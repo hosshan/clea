@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { invoke } from '@tauri-apps/api';
+import { invoke } from '@tauri-apps/api/core';
 import {
   Dialog,
   DialogContent,
@@ -24,6 +24,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { Loader2, AlertCircle, CheckCircle2, Plus, Trash2 } from 'lucide-react';
+import { errorMessage } from '@/hooks/useTauri';
 import type { CsvData } from '@/types/csv';
 
 interface CustomValidationProps {
@@ -67,7 +68,7 @@ export const CustomValidation: React.FC<CustomValidationProps> = ({
   const [minLength, setMinLength] = useState('');
   const [maxLength, setMaxLength] = useState('');
   const [pattern, setPattern] = useState('');
-  const [errorMessage, setErrorMessage] = useState('');
+  const [ruleMessage, setRuleMessage] = useState('');
 
   const handleAddRule = () => {
     const parameters: Record<string, string> = {};
@@ -89,9 +90,9 @@ export const CustomValidation: React.FC<CustomValidationProps> = ({
     const newRule: ValidationRule = {
       rule_type: ruleType,
       column_index: selectedColumn,
-      column_name: csvData.headers[selectedColumn] || `Column ${selectedColumn}`,
+      column_name: csvData.headers[selectedColumn] || `列${selectedColumn + 1}`,
       parameters,
-      error_message: errorMessage || undefined,
+      error_message: ruleMessage || undefined,
     };
 
     setRules([...rules, newRule]);
@@ -102,7 +103,7 @@ export const CustomValidation: React.FC<CustomValidationProps> = ({
     setMinLength('');
     setMaxLength('');
     setPattern('');
-    setErrorMessage('');
+    setRuleMessage('');
   };
 
   const handleRemoveRule = (index: number) => {
@@ -111,7 +112,7 @@ export const CustomValidation: React.FC<CustomValidationProps> = ({
 
   const handleValidate = async () => {
     if (rules.length === 0) {
-      setError('Please add at least one validation rule');
+      setError('ルールを1つ以上追加してください');
       return;
     }
 
@@ -124,7 +125,7 @@ export const CustomValidation: React.FC<CustomValidationProps> = ({
       });
       setErrors(validationErrors);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to validate data');
+      setError(errorMessage(err));
     } finally {
       setIsValidating(false);
     }
@@ -132,11 +133,11 @@ export const CustomValidation: React.FC<CustomValidationProps> = ({
 
   const getRuleTypeLabel = (type: string): string => {
     const labels: Record<string, string> = {
-      range: 'Range',
-      length: 'Length',
-      pattern: 'Pattern',
-      required: 'Required',
-      unique: 'Unique',
+      range: '数値の範囲',
+      length: '文字数',
+      pattern: '正規表現',
+      required: '必須',
+      unique: '重複なし',
     };
     return labels[type] || type;
   };
@@ -150,9 +151,9 @@ export const CustomValidation: React.FC<CustomValidationProps> = ({
       case 'pattern':
         return rule.parameters.pattern || '';
       case 'required':
-        return 'Must not be empty';
+        return '空欄は不可';
       case 'unique':
-        return 'Must be unique';
+        return '重複は不可';
       default:
         return '';
     }
@@ -162,9 +163,9 @@ export const CustomValidation: React.FC<CustomValidationProps> = ({
     <Dialog open={isOpen} onOpenChange={onClose}>
       <DialogContent className="max-w-6xl max-h-[90vh] flex flex-col">
         <DialogHeader className="flex-shrink-0">
-          <DialogTitle>Custom Validation Rules</DialogTitle>
+          <DialogTitle>入力ルールで検査</DialogTitle>
           <DialogDescription>
-            Define custom validation rules for your data columns
+            列ごとにルールを決めて、外れている値を探します
           </DialogDescription>
         </DialogHeader>
 
@@ -172,11 +173,11 @@ export const CustomValidation: React.FC<CustomValidationProps> = ({
           <div className="space-y-4 p-1">
             {/* Add Rule Form */}
             <div className="border rounded-lg p-4 space-y-4">
-              <h3 className="text-sm font-semibold">Add Validation Rule</h3>
+              <h3 className="text-sm font-semibold">ルールを追加</h3>
 
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <Label>Column</Label>
+                  <Label>列</Label>
                   <Select
                     value={selectedColumn.toString()}
                     onValueChange={(v) => setSelectedColumn(parseInt(v))}
@@ -195,7 +196,7 @@ export const CustomValidation: React.FC<CustomValidationProps> = ({
                 </div>
 
                 <div className="space-y-2">
-                  <Label>Rule Type</Label>
+                  <Label>ルールの種類</Label>
                   <Select
                     value={ruleType}
                     onValueChange={(v) => setRuleType(v as ValidationRule['rule_type'])}
@@ -204,11 +205,11 @@ export const CustomValidation: React.FC<CustomValidationProps> = ({
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="required">Required</SelectItem>
-                      <SelectItem value="unique">Unique</SelectItem>
-                      <SelectItem value="range">Range (numeric)</SelectItem>
-                      <SelectItem value="length">Length</SelectItem>
-                      <SelectItem value="pattern">Pattern (regex)</SelectItem>
+                      <SelectItem value="required">必須</SelectItem>
+                      <SelectItem value="unique">重複なし</SelectItem>
+                      <SelectItem value="range">数値の範囲</SelectItem>
+                      <SelectItem value="length">文字数</SelectItem>
+                      <SelectItem value="pattern">正規表現</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -218,21 +219,21 @@ export const CustomValidation: React.FC<CustomValidationProps> = ({
               {ruleType === 'range' && (
                 <div className="grid grid-cols-2 gap-4">
                   <div className="space-y-2">
-                    <Label>Min Value</Label>
+                    <Label>最小値</Label>
                     <Input
                       type="number"
                       value={minValue}
                       onChange={(e) => setMinValue(e.target.value)}
-                      placeholder="Minimum"
+                      placeholder="最小"
                     />
                   </div>
                   <div className="space-y-2">
-                    <Label>Max Value</Label>
+                    <Label>最大値</Label>
                     <Input
                       type="number"
                       value={maxValue}
                       onChange={(e) => setMaxValue(e.target.value)}
-                      placeholder="Maximum"
+                      placeholder="最大"
                     />
                   </div>
                 </div>
@@ -241,21 +242,21 @@ export const CustomValidation: React.FC<CustomValidationProps> = ({
               {ruleType === 'length' && (
                 <div className="grid grid-cols-2 gap-4">
                   <div className="space-y-2">
-                    <Label>Min Length</Label>
+                    <Label>最少文字数</Label>
                     <Input
                       type="number"
                       value={minLength}
                       onChange={(e) => setMinLength(e.target.value)}
-                      placeholder="Minimum length"
+                      placeholder="最少"
                     />
                   </div>
                   <div className="space-y-2">
-                    <Label>Max Length</Label>
+                    <Label>最多文字数</Label>
                     <Input
                       type="number"
                       value={maxLength}
                       onChange={(e) => setMaxLength(e.target.value)}
-                      placeholder="Maximum length"
+                      placeholder="最多"
                     />
                   </div>
                 </div>
@@ -263,7 +264,7 @@ export const CustomValidation: React.FC<CustomValidationProps> = ({
 
               {ruleType === 'pattern' && (
                 <div className="space-y-2">
-                  <Label>Regular Expression Pattern</Label>
+                  <Label>正規表現</Label>
                   <Input
                     value={pattern}
                     onChange={(e) => setPattern(e.target.value)}
@@ -273,32 +274,32 @@ export const CustomValidation: React.FC<CustomValidationProps> = ({
               )}
 
               <div className="space-y-2">
-                <Label>Custom Error Message (optional)</Label>
+                <Label>エラーの文言（任意）</Label>
                 <Input
-                  value={errorMessage}
-                  onChange={(e) => setErrorMessage(e.target.value)}
-                  placeholder="Enter custom error message"
+                  value={ruleMessage}
+                  onChange={(e) => setRuleMessage(e.target.value)}
+                  placeholder="例: 部署名を入力してください"
                 />
               </div>
 
               <Button onClick={handleAddRule} className="w-full">
                 <Plus className="mr-2 h-4 w-4" />
-                Add Rule
+                ルールを追加
               </Button>
             </div>
 
             {/* Current Rules */}
             {rules.length > 0 && (
               <div className="space-y-2">
-                <h3 className="text-sm font-semibold">Current Rules ({rules.length})</h3>
+                <h3 className="text-sm font-semibold">追加したルール（{rules.length}件）</h3>
                 <div className="border rounded-md">
                   <Table>
                     <TableHeader>
                       <TableRow>
-                        <TableHead>Column</TableHead>
-                        <TableHead>Type</TableHead>
-                        <TableHead>Constraint</TableHead>
-                        <TableHead>Error Message</TableHead>
+                        <TableHead>列</TableHead>
+                        <TableHead>種類</TableHead>
+                        <TableHead>条件</TableHead>
+                        <TableHead>エラーの文言</TableHead>
                         <TableHead className="w-12"></TableHead>
                       </TableRow>
                     </TableHeader>
@@ -339,10 +340,10 @@ export const CustomValidation: React.FC<CustomValidationProps> = ({
               {isValidating ? (
                 <>
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                  Validating...
+                  検査しています…
                 </>
               ) : (
-                'Validate Data'
+                '検査する'
               )}
             </Button>
 
@@ -359,7 +360,7 @@ export const CustomValidation: React.FC<CustomValidationProps> = ({
               <Alert>
                 <CheckCircle2 className="h-4 w-4" />
                 <AlertDescription>
-                  All data passed validation! No errors found.
+                  すべての値がルールに合っています
                 </AlertDescription>
               </Alert>
             )}
@@ -372,7 +373,7 @@ export const CustomValidation: React.FC<CustomValidationProps> = ({
                 <Alert variant="destructive">
                   <AlertCircle className="h-4 w-4" />
                   <AlertDescription>
-                    Found {errors.length} validation error(s)
+                    ルールに合わない値が{errors.length}件あります
                   </AlertDescription>
                 </Alert>
                 <div className="border rounded-md">
@@ -380,11 +381,11 @@ export const CustomValidation: React.FC<CustomValidationProps> = ({
                     <Table>
                       <TableHeader>
                         <TableRow>
-                          <TableHead>Row</TableHead>
-                          <TableHead>Column</TableHead>
-                          <TableHead>Value</TableHead>
-                          <TableHead>Rule</TableHead>
-                          <TableHead>Message</TableHead>
+                          <TableHead>行</TableHead>
+                          <TableHead>列</TableHead>
+                          <TableHead>値</TableHead>
+                          <TableHead>ルール</TableHead>
+                          <TableHead>内容</TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -415,7 +416,7 @@ export const CustomValidation: React.FC<CustomValidationProps> = ({
 
         <DialogFooter className="flex-shrink-0">
           <Button variant="outline" onClick={onClose}>
-            Close
+            閉じる
           </Button>
         </DialogFooter>
       </DialogContent>

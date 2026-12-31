@@ -121,9 +121,9 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
     <Dialog open={isOpen} onOpenChange={onClose}>
       <DialogContent className="max-w-3xl max-h-[90vh] flex flex-col">
         <DialogHeader className="flex-shrink-0">
-          <DialogTitle>Import/Export Settings</DialogTitle>
+          <DialogTitle>読み込みと書き出しの設定</DialogTitle>
           <DialogDescription>
-            Configure default settings for importing and exporting CSV files
+            CSV を読み込むとき・書き出すときの初期値を決めます
           </DialogDescription>
         </DialogHeader>
 
@@ -131,11 +131,11 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
           <TabsList className="grid w-full grid-cols-2 flex-shrink-0">
             <TabsTrigger value="export">
               <FileDown className="mr-2 h-4 w-4" />
-              Export Settings
+              書き出し
             </TabsTrigger>
             <TabsTrigger value="import">
               <FileUp className="mr-2 h-4 w-4" />
-              Import Settings
+              読み込み
             </TabsTrigger>
           </TabsList>
 
@@ -143,11 +143,11 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
             <div className="space-y-4 p-4 pb-8">
             {/* File Format Section */}
             <div className="space-y-3">
-              <h3 className="text-sm font-semibold">File Format</h3>
+              <h3 className="text-sm font-semibold">ファイル形式</h3>
 
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <Label htmlFor="export-encoding">Encoding</Label>
+                  <Label htmlFor="export-encoding">文字コード</Label>
                   <Select value={exportEncoding} onValueChange={setExportEncoding}>
                     <SelectTrigger id="export-encoding">
                       <SelectValue />
@@ -163,16 +163,16 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
                 </div>
 
                 <div className="space-y-2">
-                  <Label htmlFor="export-delimiter">Delimiter</Label>
+                  <Label htmlFor="export-delimiter">区切り文字</Label>
                   <Select value={exportDelimiter} onValueChange={setExportDelimiter}>
                     <SelectTrigger id="export-delimiter">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value=",">Comma (,)</SelectItem>
-                      <SelectItem value="\t">Tab</SelectItem>
-                      <SelectItem value=";">Semicolon (;)</SelectItem>
-                      <SelectItem value="|">Pipe (|)</SelectItem>
+                      <SelectItem value=",">カンマ (,)</SelectItem>
+                      <SelectItem value="\t">タブ</SelectItem>
+                      <SelectItem value=";">セミコロン (;)</SelectItem>
+                      <SelectItem value="|">パイプ (|)</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -180,7 +180,7 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
 
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <Label htmlFor="export-line-ending">Line Ending</Label>
+                  <Label htmlFor="export-line-ending">改行コード</Label>
                   <Select value={exportLineEnding} onValueChange={setExportLineEnding}>
                     <SelectTrigger id="export-line-ending">
                       <SelectValue />
@@ -194,15 +194,15 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
                 </div>
 
                 <div className="space-y-2">
-                  <Label htmlFor="export-quote">Quote Character</Label>
+                  <Label htmlFor="export-quote">引用符</Label>
                   <Select value={exportQuoteChar} onValueChange={setExportQuoteChar}>
                     <SelectTrigger id="export-quote">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value='"'>Double Quote (")</SelectItem>
-                      <SelectItem value="'">Single Quote (')</SelectItem>
-                      <SelectItem value="none">None</SelectItem>
+                      <SelectItem value='"'>ダブルクォート (")</SelectItem>
+                      <SelectItem value="'">シングルクォート (')</SelectItem>
+                      <SelectItem value="none">なし</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -214,7 +214,7 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
                   checked={includeHeaders}
                   onCheckedChange={(checked) => setIncludeHeaders(!!checked)}
                 />
-                <Label htmlFor="include-headers">Include headers in export</Label>
+                <Label htmlFor="include-headers">列名を書き出す</Label>
               </div>
             </div>
 
@@ -222,11 +222,11 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
 
             {/* Data Format Section */}
             <div className="space-y-3">
-              <h3 className="text-sm font-semibold">Data Format</h3>
+              <h3 className="text-sm font-semibold">データの表記</h3>
 
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <Label htmlFor="date-format">Date Format</Label>
+                  <Label htmlFor="date-format">日付</Label>
                   <Select value={exportDateFormat} onValueChange={setExportDateFormat}>
                     <SelectTrigger id="date-format">
                       <SelectValue />
@@ -241,15 +241,15 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
                 </div>
 
                 <div className="space-y-2">
-                  <Label htmlFor="number-format">Number Format</Label>
+                  <Label htmlFor="number-format">数値</Label>
                   <Select value={exportNumberFormat} onValueChange={setExportNumberFormat}>
                     <SelectTrigger id="number-format">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="decimal">Decimal (1234.56)</SelectItem>
-                      <SelectItem value="comma">Comma (1,234.56)</SelectItem>
-                      <SelectItem value="european">European (1.234,56)</SelectItem>
+                      <SelectItem value="decimal">区切りなし (1234.56)</SelectItem>
+                      <SelectItem value="comma">カンマ区切り (1,234.56)</SelectItem>
+                      <SelectItem value="european">欧州式 (1.234,56)</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -260,7 +260,7 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
 
             {/* Backup Section */}
             <div className="space-y-3">
-              <h3 className="text-sm font-semibold">Backup</h3>
+              <h3 className="text-sm font-semibold">バックアップ</h3>
 
               <div className="flex items-center space-x-2">
                 <Checkbox
@@ -268,20 +268,20 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
                   checked={createBackup}
                   onCheckedChange={(checked) => setCreateBackup(!!checked)}
                 />
-                <Label htmlFor="create-backup">Create backup before overwriting files</Label>
+                <Label htmlFor="create-backup">上書きする前にバックアップを作る</Label>
               </div>
 
               {createBackup && (
                 <div className="space-y-2 ml-6">
-                  <Label>Backup Location</Label>
+                  <Label>バックアップの保存先</Label>
                   <RadioGroup value={backupLocation} onValueChange={setBackupLocation}>
                     <div className="flex items-center space-x-2">
                       <RadioGroupItem value="same" id="same-folder" />
-                      <Label htmlFor="same-folder">Same folder as original file</Label>
+                      <Label htmlFor="same-folder">元のファイルと同じフォルダ</Label>
                     </div>
                     <div className="flex items-center space-x-2">
                       <RadioGroupItem value="backup" id="backup-folder" />
-                      <Label htmlFor="backup-folder">Dedicated backup folder</Label>
+                      <Label htmlFor="backup-folder">専用のフォルダ</Label>
                     </div>
                   </RadioGroup>
                 </div>
@@ -294,7 +294,7 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
                 size="sm"
                 onClick={() => handleResetDefaults('export')}
               >
-                Reset to Defaults
+                初期値に戻す
               </Button>
             </div>
               </div>
@@ -304,17 +304,17 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
               <div className="space-y-4 p-4 pb-8">
             {/* File Detection Section */}
             <div className="space-y-3">
-              <h3 className="text-sm font-semibold">File Detection</h3>
+              <h3 className="text-sm font-semibold">ファイルの判定</h3>
 
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <Label htmlFor="import-encoding">Encoding</Label>
+                  <Label htmlFor="import-encoding">文字コード</Label>
                   <Select value={importEncoding} onValueChange={setImportEncoding}>
                     <SelectTrigger id="import-encoding">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="auto">Auto-detect</SelectItem>
+                      <SelectItem value="auto">自動判定</SelectItem>
                       <SelectItem value="utf8">UTF-8</SelectItem>
                       <SelectItem value="shift_jis">Shift-JIS</SelectItem>
                       <SelectItem value="euc_jp">EUC-JP</SelectItem>
@@ -324,17 +324,17 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
                 </div>
 
                 <div className="space-y-2">
-                  <Label htmlFor="import-delimiter">Delimiter</Label>
+                  <Label htmlFor="import-delimiter">区切り文字</Label>
                   <Select value={importDelimiter} onValueChange={setImportDelimiter}>
                     <SelectTrigger id="import-delimiter">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="auto">Auto-detect</SelectItem>
-                      <SelectItem value=",">Comma (,)</SelectItem>
-                      <SelectItem value="\t">Tab</SelectItem>
-                      <SelectItem value=";">Semicolon (;)</SelectItem>
-                      <SelectItem value="|">Pipe (|)</SelectItem>
+                      <SelectItem value="auto">自動判定</SelectItem>
+                      <SelectItem value=",">カンマ (,)</SelectItem>
+                      <SelectItem value="\t">タブ</SelectItem>
+                      <SelectItem value=";">セミコロン (;)</SelectItem>
+                      <SelectItem value="|">パイプ (|)</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -346,7 +346,7 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
                   checked={hasHeaders}
                   onCheckedChange={(checked) => setHasHeaders(!!checked)}
                 />
-                <Label htmlFor="has-headers">First row contains headers</Label>
+                <Label htmlFor="has-headers">1行目を列名として扱う</Label>
               </div>
             </div>
 
@@ -354,11 +354,11 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
 
             {/* Data Processing Section */}
             <div className="space-y-3">
-              <h3 className="text-sm font-semibold">Data Processing</h3>
+              <h3 className="text-sm font-semibold">データの処理</h3>
 
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <Label htmlFor="skip-rows">Skip Rows</Label>
+                  <Label htmlFor="skip-rows">読み飛ばす行数</Label>
                   <Input
                     id="skip-rows"
                     type="number"
@@ -369,12 +369,12 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
                 </div>
 
                 <div className="space-y-2">
-                  <Label htmlFor="max-rows">Max Rows (optional)</Label>
+                  <Label htmlFor="max-rows">読み込む最大行数（任意）</Label>
                   <Input
                     id="max-rows"
                     type="number"
                     min="0"
-                    placeholder="All rows"
+                    placeholder="すべて"
                     value={maxRows}
                     onChange={(e) => setMaxRows(e.target.value)}
                   />
@@ -388,7 +388,7 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
                     checked={trimWhitespace}
                     onCheckedChange={(checked) => setTrimWhitespace(!!checked)}
                   />
-                  <Label htmlFor="trim-whitespace">Trim whitespace from values</Label>
+                  <Label htmlFor="trim-whitespace">値の前後の空白を取り除く</Label>
                 </div>
 
                 <div className="flex items-center space-x-2">
@@ -397,7 +397,7 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
                     checked={parseNumbers}
                     onCheckedChange={(checked) => setParseNumbers(!!checked)}
                   />
-                  <Label htmlFor="parse-numbers">Parse numeric values</Label>
+                  <Label htmlFor="parse-numbers">数値として解釈する</Label>
                 </div>
 
                 <div className="flex items-center space-x-2">
@@ -406,19 +406,19 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
                     checked={parseDates}
                     onCheckedChange={(checked) => setParseDates(!!checked)}
                   />
-                  <Label htmlFor="parse-dates">Parse date values</Label>
+                  <Label htmlFor="parse-dates">日付として解釈する</Label>
                 </div>
               </div>
 
               {parseDates && (
                 <div className="space-y-2 ml-6">
-                  <Label htmlFor="import-date-format">Date Format</Label>
+                  <Label htmlFor="import-date-format">日付</Label>
                   <Select value={importDateFormat} onValueChange={setImportDateFormat}>
                     <SelectTrigger id="import-date-format">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="auto">Auto-detect</SelectItem>
+                      <SelectItem value="auto">自動判定</SelectItem>
                       <SelectItem value="YYYY-MM-DD">YYYY-MM-DD</SelectItem>
                       <SelectItem value="DD/MM/YYYY">DD/MM/YYYY</SelectItem>
                       <SelectItem value="MM/DD/YYYY">MM/DD/YYYY</SelectItem>
@@ -435,7 +435,7 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
                 size="sm"
                 onClick={() => handleResetDefaults('import')}
               >
-                Reset to Defaults
+                初期値に戻す
               </Button>
             </div>
           </div>
@@ -444,11 +444,11 @@ export const ImportExportSettings: React.FC<ImportExportSettingsProps> = ({
 
       <DialogFooter className="flex-shrink-0">
           <Button variant="outline" onClick={onClose}>
-            Cancel
+            キャンセル
           </Button>
           <Button onClick={handleSaveSettings}>
             <Save className="mr-2 h-4 w-4" />
-            Save Settings
+            設定を保存
           </Button>
         </DialogFooter>
       </DialogContent>

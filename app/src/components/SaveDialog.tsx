@@ -26,7 +26,7 @@ interface SaveDialogProps {
   title?: string;
 }
 
-export function SaveDialog({ isOpen, onClose, onSave, title = 'Save As' }: SaveDialogProps) {
+export function SaveDialog({ isOpen, onClose, onSave, title = '名前を付けて保存' }: SaveDialogProps) {
   const { data } = useCsvStore();
 
   // Initialize encoding based on current file's encoding
@@ -46,8 +46,9 @@ export function SaveDialog({ isOpen, onClose, onSave, title = 'Save As' }: SaveD
   useEffect(() => {
     if (isOpen) {
       setEncoding(getInitialEncoding());
+      setFormat(data?.metadata.delimiter === '\t' ? 'tsv' : 'csv');
     }
-  }, [isOpen, data?.metadata?.encoding]);
+  }, [isOpen, data?.metadata?.encoding, data?.metadata?.delimiter]);
 
   if (!isOpen) return null;
 
@@ -61,30 +62,30 @@ export function SaveDialog({ isOpen, onClose, onSave, title = 'Save As' }: SaveD
 
   return (
     <Dialog open={isOpen} onOpenChange={onClose}>
-      <DialogContent className="sm:max-w-[425px]">
+      <DialogContent className="sm:max-w-[425px]" aria-describedby={undefined}>
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
         </DialogHeader>
 
         <div className="grid gap-4 py-4">
           <div className="grid gap-2">
-            <Label htmlFor="format">File Format</Label>
+            <Label htmlFor="format">形式</Label>
             <Select value={format} onValueChange={(value: string) => setFormat(value as 'csv' | 'tsv')}>
               <SelectTrigger id="format">
-                <SelectValue placeholder="Select format" />
+                <SelectValue placeholder="形式を選択" />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="csv">CSV (Comma Separated)</SelectItem>
-                <SelectItem value="tsv">TSV (Tab Separated)</SelectItem>
+                <SelectItem value="csv">CSV（カンマ区切り）</SelectItem>
+                <SelectItem value="tsv">TSV（タブ区切り）</SelectItem>
               </SelectContent>
             </Select>
           </div>
 
           <div className="grid gap-2">
-            <Label htmlFor="encoding">Encoding</Label>
+            <Label htmlFor="encoding">文字コード</Label>
             <Select value={encoding} onValueChange={(value: string) => setEncoding(value as 'utf8' | 'shift_jis' | 'euc_jp')}>
               <SelectTrigger id="encoding">
-                <SelectValue placeholder="Select encoding" />
+                <SelectValue placeholder="文字コードを選択" />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="utf8">UTF-8</SelectItem>
@@ -100,16 +101,16 @@ export function SaveDialog({ isOpen, onClose, onSave, title = 'Save As' }: SaveD
               checked={createBackup}
               onCheckedChange={(checked: boolean | 'indeterminate') => setCreateBackup(checked === true)}
             />
-            <Label htmlFor="backup">Create backup before saving</Label>
+            <Label htmlFor="backup">上書きする前に元のファイルのバックアップを作る</Label>
           </div>
         </div>
 
         <DialogFooter>
           <Button variant="outline" onClick={onClose}>
-            Cancel
+            キャンセル
           </Button>
           <Button onClick={handleSave}>
-            Save
+            保存先を選ぶ…
           </Button>
         </DialogFooter>
       </DialogContent>

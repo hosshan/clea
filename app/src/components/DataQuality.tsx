@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { invoke } from '@tauri-apps/api';
+import React, { useEffect, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import {
   Dialog,
   DialogContent,
@@ -22,13 +22,15 @@ import {
 } from '@/components/ui/table';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Loader2, AlertCircle, CheckCircle2, TrendingDown, Copy, AlertTriangle } from 'lucide-react';
+import { errorMessage } from '@/hooks/useTauri';
 import type { CsvData } from '@/types/csv';
 
 interface DataQualityProps {
   isOpen: boolean;
   onClose: () => void;
   csvData: CsvData;
-  onApplyCleansing?: (result: CleansingResult) => void;
+  /** 指定した行（データ全体での位置、0始まり）を表から削除する */
+  onRemoveRows: (rowIndices: number[], label: string) => void;
 }
 
 interface QualityReport {
@@ -76,96 +78,40 @@ interface OutlierDetail {
   method: string;
 }
 
-interface CleansingResult {
-  rows_affected: number;
-  cells_modified: number;
-  modifications: ModificationDetail[];
-}
-
-interface ModificationDetail {
-  row_index: number;
-  column_index: number;
-  old_value: string;
-  new_value: string;
-}
-
 export const DataQuality: React.FC<DataQualityProps> = ({
   isOpen,
   onClose,
   csvData,
-  onApplyCleansing,
+  onRemoveRows,
 }) => {
   const [isAnalyzing, setIsAnalyzing] = useState(false);
-  const [isCleansing, setIsCleansing] = useState(false);
   const [report, setReport] = useState<QualityReport | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const handleAnalyze = async () => {
+  // 開いたときと、行を消したあとに調べ直す。古いデータの結果で行を消さないように、前の結果は捨てる
+  useEffect(() => {
+    setReport(null);
+    setError(null);
+    if (!isOpen) return;
+    let current = true;
     setIsAnalyzing(true);
-    setError(null);
-    try {
-      const qualityReport = await invoke<QualityReport>('generate_quality_report', {
-        data: csvData,
-      });
-      setReport(qualityReport);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to generate quality report');
-    } finally {
-      setIsAnalyzing(false);
-    }
+    invoke<QualityReport>('generate_quality_report', { data: csvData })
+      .then((result) => current && setReport(result))
+      .catch((err) => current && setError(errorMessage(err)))
+      .finally(() => current && setIsAnalyzing(false));
+    return () => {
+      current = false;
+    };
+  }, [isOpen, csvData]);
+
+  /** 重複した行のうち、最初の1行を残して消す */
+  const handleRemoveDuplicates = () => {
+    if (!report) return;
+    const rows = report.duplicates.duplicate_rows.flatMap((d) => d.row_indices.slice(1));
+    onRemoveRows(rows, `重複した${rows.length}行を削除`);
   };
 
-  const handleRemoveDuplicates = async () => {
-    setIsCleansing(true);
-    setError(null);
-    try {
-      const [, result] = await invoke<[CsvData, CleansingResult]>('cleanse_data', {
-        data: csvData,
-        options: {
-          action: 'removeduplicates',
-          column_indices: null,
-          parameters: {},
-        },
-      });
-
-      if (onApplyCleansing) {
-        onApplyCleansing(result);
-      }
-
-      // Re-analyze after cleansing
-      await handleAnalyze();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to remove duplicates');
-    } finally {
-      setIsCleansing(false);
-    }
-  };
-
-  const handleRemoveOutliers = async () => {
-    setIsCleansing(true);
-    setError(null);
-    try {
-      const [, result] = await invoke<[CsvData, CleansingResult]>('cleanse_data', {
-        data: csvData,
-        options: {
-          action: 'removeoutliers',
-          column_indices: null,
-          parameters: {},
-        },
-      });
-
-      if (onApplyCleansing) {
-        onApplyCleansing(result);
-      }
-
-      // Re-analyze after cleansing
-      await handleAnalyze();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to remove outliers');
-    } finally {
-      setIsCleansing(false);
-    }
-  };
+  const outlierRows = [...new Set(report?.outliers.outlier_details.map((o) => o.row_index))];
 
   const getQualityColor = (value: number): string => {
     if (value >= 0.9) return 'text-green-600';
@@ -181,9 +127,9 @@ export const DataQuality: React.FC<DataQualityProps> = ({
     <Dialog open={isOpen} onOpenChange={onClose}>
       <DialogContent className="max-w-6xl max-h-[90vh] flex flex-col">
         <DialogHeader className="flex-shrink-0">
-          <DialogTitle>Data Quality Analysis</DialogTitle>
+          <DialogTitle>データの品質</DialogTitle>
           <DialogDescription>
-            Comprehensive data quality report with cleansing recommendations
+            空欄・重複・外れ値を調べます。削除した行は元に戻せます
           </DialogDescription>
         </DialogHeader>
 
@@ -191,39 +137,30 @@ export const DataQuality: React.FC<DataQualityProps> = ({
           <div className="space-y-4 p-1">
             {/* Action Buttons */}
             <div className="flex gap-2">
-              <Button
-                onClick={handleAnalyze}
-                disabled={isAnalyzing || isCleansing}
-              >
-                {isAnalyzing ? (
-                  <>
-                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                    Analyzing...
-                  </>
-                ) : (
-                  'Analyze Quality'
-                )}
-              </Button>
+              {isAnalyzing && (
+                <span className="flex items-center text-sm text-muted-foreground">
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  調べています…
+                </span>
+              )}
               {report && (
                 <>
                   {report.duplicates.total_duplicates > 0 && (
                     <Button
                       onClick={handleRemoveDuplicates}
-                      disabled={isCleansing}
                       variant="destructive"
                     >
                       <Copy className="mr-2 h-4 w-4" />
-                      Remove {report.duplicates.total_duplicates} Duplicates
+                      重複した{report.duplicates.total_duplicates}行を削除
                     </Button>
                   )}
                   {report.outliers.total_outliers > 0 && (
                     <Button
-                      onClick={handleRemoveOutliers}
-                      disabled={isCleansing}
+                      onClick={() => onRemoveRows(outlierRows, `外れ値を含む${outlierRows.length}行を削除`)}
                       variant="destructive"
                     >
                       <TrendingDown className="mr-2 h-4 w-4" />
-                      Remove {report.outliers.total_outliers} Outliers
+                      外れ値を含む{outlierRows.length}行を削除
                     </Button>
                   )}
                 </>
@@ -242,17 +179,17 @@ export const DataQuality: React.FC<DataQualityProps> = ({
             {report && (
               <Tabs defaultValue="overview" className="w-full">
                 <TabsList className="grid w-full grid-cols-4">
-                  <TabsTrigger value="overview">Overview</TabsTrigger>
-                  <TabsTrigger value="columns">Column Quality</TabsTrigger>
+                  <TabsTrigger value="overview">概要</TabsTrigger>
+                  <TabsTrigger value="columns">列ごと</TabsTrigger>
                   <TabsTrigger value="duplicates">
-                    Duplicates {report.duplicates.total_duplicates > 0 && (
+                    重複 {report.duplicates.total_duplicates > 0 && (
                       <Badge variant="destructive" className="ml-2">
                         {report.duplicates.total_duplicates}
                       </Badge>
                     )}
                   </TabsTrigger>
                   <TabsTrigger value="outliers">
-                    Outliers {report.outliers.total_outliers > 0 && (
+                    外れ値 {report.outliers.total_outliers > 0 && (
                       <Badge variant="destructive" className="ml-2">
                         {report.outliers.total_outliers}
                       </Badge>
@@ -264,35 +201,35 @@ export const DataQuality: React.FC<DataQualityProps> = ({
                 <TabsContent value="overview" className="space-y-4">
                   <div className="grid grid-cols-2 gap-4">
                     <div className="border rounded-lg p-4">
-                      <div className="text-sm text-muted-foreground">Total Rows</div>
+                      <div className="text-sm text-muted-foreground">行数</div>
                       <div className="text-2xl font-bold">{report.total_rows.toLocaleString()}</div>
                     </div>
                     <div className="border rounded-lg p-4">
-                      <div className="text-sm text-muted-foreground">Total Columns</div>
+                      <div className="text-sm text-muted-foreground">列数</div>
                       <div className="text-2xl font-bold">{report.total_columns}</div>
                     </div>
                     <div className="border rounded-lg p-4">
-                      <div className="text-sm text-muted-foreground">Data Completeness</div>
+                      <div className="text-sm text-muted-foreground">入力済みの割合</div>
                       <div className={`text-2xl font-bold ${getQualityColor(report.completeness)}`}>
                         {formatPercentage(report.completeness)}
                       </div>
                     </div>
                     <div className="border rounded-lg p-4">
-                      <div className="text-sm text-muted-foreground">Quality Score</div>
+                      <div className="text-sm text-muted-foreground">評価</div>
                       <div className={`text-2xl font-bold ${getQualityColor(report.completeness)}`}>
-                        {report.completeness >= 0.9 ? 'Excellent' : report.completeness >= 0.7 ? 'Good' : 'Poor'}
+                        {report.completeness >= 0.9 ? '良好' : report.completeness >= 0.7 ? 'おおむね良好' : '要確認'}
                       </div>
                     </div>
                   </div>
 
                   {/* Quick Issues Summary */}
                   <div className="space-y-2">
-                    <h3 className="text-sm font-semibold">Issues Found</h3>
+                    <h3 className="text-sm font-semibold">見つかった問題</h3>
                     {report.duplicates.total_duplicates === 0 && report.outliers.total_outliers === 0 && (
                       <Alert>
                         <CheckCircle2 className="h-4 w-4" />
                         <AlertDescription>
-                          No data quality issues detected! Your data looks clean.
+                          問題は見つかりませんでした
                         </AlertDescription>
                       </Alert>
                     )}
@@ -300,7 +237,7 @@ export const DataQuality: React.FC<DataQualityProps> = ({
                       <Alert variant="destructive">
                         <AlertTriangle className="h-4 w-4" />
                         <AlertDescription>
-                          Found {report.duplicates.total_duplicates} duplicate rows
+                          重複した行が{report.duplicates.total_duplicates}行あります
                         </AlertDescription>
                       </Alert>
                     )}
@@ -308,7 +245,7 @@ export const DataQuality: React.FC<DataQualityProps> = ({
                       <Alert variant="destructive">
                         <AlertTriangle className="h-4 w-4" />
                         <AlertDescription>
-                          Found {report.outliers.total_outliers} statistical outliers
+                          外れ値が{report.outliers.total_outliers}件あります
                         </AlertDescription>
                       </Alert>
                     )}
@@ -322,12 +259,12 @@ export const DataQuality: React.FC<DataQualityProps> = ({
                       <Table>
                         <TableHeader>
                           <TableRow>
-                            <TableHead>Column</TableHead>
-                            <TableHead>Type</TableHead>
-                            <TableHead>Completeness</TableHead>
-                            <TableHead>Uniqueness</TableHead>
-                            <TableHead>Consistency</TableHead>
-                            <TableHead>Empty</TableHead>
+                            <TableHead>列</TableHead>
+                            <TableHead>種類</TableHead>
+                            <TableHead>入力済み</TableHead>
+                            <TableHead>重複のなさ</TableHead>
+                            <TableHead>型のそろい方</TableHead>
+                            <TableHead>空欄</TableHead>
                           </TableRow>
                         </TableHeader>
                         <TableBody>
@@ -358,7 +295,7 @@ export const DataQuality: React.FC<DataQualityProps> = ({
                   {report.duplicates.total_duplicates === 0 ? (
                     <Alert>
                       <CheckCircle2 className="h-4 w-4" />
-                      <AlertDescription>No duplicate rows found!</AlertDescription>
+                      <AlertDescription>重複した行はありません</AlertDescription>
                     </Alert>
                   ) : (
                     <div className="border rounded-md">
@@ -366,8 +303,8 @@ export const DataQuality: React.FC<DataQualityProps> = ({
                         <Table>
                           <TableHeader>
                             <TableRow>
-                              <TableHead>Row Indices</TableHead>
-                              <TableHead>Count</TableHead>
+                              <TableHead>行番号</TableHead>
+                              <TableHead>件数</TableHead>
                             </TableRow>
                           </TableHeader>
                           <TableBody>
@@ -392,7 +329,7 @@ export const DataQuality: React.FC<DataQualityProps> = ({
                   {report.outliers.total_outliers === 0 ? (
                     <Alert>
                       <CheckCircle2 className="h-4 w-4" />
-                      <AlertDescription>No outliers detected!</AlertDescription>
+                      <AlertDescription>外れ値はありません</AlertDescription>
                     </Alert>
                   ) : (
                     <div className="border rounded-md">
@@ -400,11 +337,11 @@ export const DataQuality: React.FC<DataQualityProps> = ({
                         <Table>
                           <TableHeader>
                             <TableRow>
-                              <TableHead>Row</TableHead>
-                              <TableHead>Column</TableHead>
-                              <TableHead>Value</TableHead>
+                              <TableHead>行</TableHead>
+                              <TableHead>列</TableHead>
+                              <TableHead>値</TableHead>
                               <TableHead>Z-Score</TableHead>
-                              <TableHead>Method</TableHead>
+                              <TableHead>判定方法</TableHead>
                             </TableRow>
                           </TableHeader>
                           <TableBody>
@@ -432,7 +369,7 @@ export const DataQuality: React.FC<DataQualityProps> = ({
 
         <DialogFooter className="flex-shrink-0">
           <Button variant="outline" onClick={onClose}>
-            Close
+            閉じる
           </Button>
         </DialogFooter>
       </DialogContent>

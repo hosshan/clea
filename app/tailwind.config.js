@@ -36,6 +36,10 @@ module.exports = {
           DEFAULT: "hsl(var(--popover))",
           foreground: "hsl(var(--popover-foreground))",
         },
+        selection: "hsl(var(--selection) / <alpha-value>)",
+        modified: "hsl(var(--modified) / <alpha-value>)",
+        added: "hsl(var(--added) / <alpha-value>)",
+        removed: "hsl(var(--removed) / <alpha-value>)",
         card: {
           DEFAULT: "hsl(var(--card))",
           foreground: "hsl(var(--card-foreground))",

@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
-import { invoke } from '@tauri-apps/api/tauri';
+import { invoke } from '@tauri-apps/api/core';
 import { Button } from './ui/Button';
 import { Input } from './ui/input';
 import { Badge } from './ui/badge';

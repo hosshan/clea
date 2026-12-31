@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { invoke } from '@tauri-apps/api';
-import { save } from '@tauri-apps/api/dialog';
+import { invoke } from '@tauri-apps/api/core';
+import { save } from '@tauri-apps/plugin-dialog';
 import {
   Dialog,
   DialogContent,
@@ -17,6 +17,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Loader2, FileDown, Eye, CheckCircle2, AlertCircle, Copy } from 'lucide-react';
+import { errorMessage } from '@/hooks/useTauri';
 import type { CsvData } from '@/types/csv';
 
 interface ExportDialogProps {
@@ -75,7 +76,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
 
       setPreview(previewText);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to generate preview');
+      setError(errorMessage(err));
     } finally {
       setIsGeneratingPreview(false);
     }
@@ -141,7 +142,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
         setSuccess(false);
       }, 1500);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to export data');
+      setError(errorMessage(err));
     } finally {
       setIsExporting(false);
     }
@@ -171,7 +172,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
         setCopySuccess(false);
       }, 2000);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to copy to clipboard');
+      setError(errorMessage(err));
     } finally {
       setIsCopying(false);
     }
@@ -179,9 +180,9 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
 
   const getFormatDescription = (fmt: ExportFormat): string => {
     const descriptions: Record<ExportFormat, string> = {
-      csv: 'Standard comma-separated values format',
-      tsv: 'Tab-separated values format',
-      markdown: 'GitHub-flavored Markdown table',
+      csv: 'カンマ区切りの標準的な形式',
+      tsv: 'タブ区切りの形式',
+      markdown: 'GitHub などで使える Markdown の表',
       jsonarray: 'JSON array of arrays',
       jsonobject: 'JSON array of objects (with headers as keys)',
     };
@@ -192,9 +193,9 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
     <Dialog open={isOpen} onOpenChange={onClose}>
       <DialogContent className="max-w-4xl max-h-[90vh] flex flex-col">
         <DialogHeader className="flex-shrink-0">
-          <DialogTitle>Export Data</DialogTitle>
+          <DialogTitle>別の形式で書き出す</DialogTitle>
           <DialogDescription>
-            Choose export format and options
+            形式を選んで、ファイルかクリップボードに書き出します
           </DialogDescription>
         </DialogHeader>
 
@@ -202,11 +203,11 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
           <TabsList className="grid w-full grid-cols-2 flex-shrink-0">
             <TabsTrigger value="format">
               <FileDown className="mr-2 h-4 w-4" />
-              Format & Options
+              形式とオプション
             </TabsTrigger>
             <TabsTrigger value="preview">
               <Eye className="mr-2 h-4 w-4" />
-              Preview
+              プレビュー
             </TabsTrigger>
           </TabsList>
 
@@ -214,7 +215,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
             <div className="space-y-4 p-4">
               {/* Format Selection */}
               <div className="space-y-3">
-                <Label className="text-base font-semibold">Export Format</Label>
+                <Label className="text-base font-semibold">形式</Label>
                 <RadioGroup value={format} onValueChange={(v) => setFormat(v as ExportFormat)}>
                   <div className="space-y-2">
                     <div className="flex items-start space-x-2">
@@ -245,7 +246,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                       <RadioGroupItem value="markdown" id="format-markdown" className="mt-1" />
                       <div>
                         <Label htmlFor="format-markdown" className="font-medium cursor-pointer">
-                          Markdown Table
+                          Markdown の表
                         </Label>
                         <p className="text-sm text-muted-foreground">
                           {getFormatDescription('markdown')}
@@ -282,7 +283,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
 
               {/* Options */}
               <div className="space-y-3 pt-4 border-t">
-                <Label className="text-base font-semibold">Export Options</Label>
+                <Label className="text-base font-semibold">オプション</Label>
 
                 <div className="flex items-center space-x-2">
                   <Checkbox
@@ -291,7 +292,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                     onCheckedChange={(checked) => setIncludeHeaders(!!checked)}
                   />
                   <Label htmlFor="include-headers" className="cursor-pointer">
-                    Include column headers
+                    列名を含める
                   </Label>
                 </div>
 
@@ -313,13 +314,13 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
               <div className="pt-4 border-t">
                 <div className="bg-muted p-3 rounded-md space-y-1 text-sm">
                   <div>
-                    <span className="font-medium">Rows:</span> {csvData.rows.length.toLocaleString()}
+                    <span className="font-medium">行数:</span> {csvData.rows.length.toLocaleString()}
                   </div>
                   <div>
-                    <span className="font-medium">Columns:</span> {csvData.headers.length}
+                    <span className="font-medium">列数:</span> {csvData.headers.length}
                   </div>
                   <div>
-                    <span className="font-medium">Format:</span> {format.toUpperCase()}
+                    <span className="font-medium">形式:</span> {format.toUpperCase()}
                   </div>
                 </div>
               </div>
@@ -341,17 +342,17 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                   {isGeneratingPreview ? (
                     <>
                       <Loader2 className="mr-2 h-3 w-3 animate-spin" />
-                      Generating...
+                      作成しています…
                     </>
                   ) : (
-                    'Refresh'
+                    '更新'
                   )}
                 </Button>
               </div>
 
               <ScrollArea className="flex-1 border rounded-md">
                 <pre className="p-4 text-xs font-mono whitespace-pre">
-                  {preview || 'No preview available'}
+                  {preview || 'プレビューはありません'}
                 </pre>
               </ScrollArea>
             </div>
@@ -369,20 +370,20 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
         {success && (
           <Alert className="flex-shrink-0">
             <CheckCircle2 className="h-4 w-4" />
-            <AlertDescription>Export completed successfully!</AlertDescription>
+            <AlertDescription>書き出しました</AlertDescription>
           </Alert>
         )}
 
         {copySuccess && (
           <Alert className="flex-shrink-0">
             <CheckCircle2 className="h-4 w-4" />
-            <AlertDescription>Copied to clipboard successfully!</AlertDescription>
+            <AlertDescription>クリップボードにコピーしました</AlertDescription>
           </Alert>
         )}
 
         <DialogFooter className="flex-shrink-0">
           <Button variant="outline" onClick={onClose} disabled={isExporting || isCopying}>
-            Cancel
+            キャンセル
           </Button>
           <Button
             variant="secondary"
@@ -392,12 +393,12 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
             {isCopying ? (
               <>
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                Copying...
+                コピーしています…
               </>
             ) : (
               <>
                 <Copy className="mr-2 h-4 w-4" />
-                Copy to Clipboard
+                クリップボードにコピー
               </>
             )}
           </Button>
@@ -405,12 +406,12 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
             {isExporting ? (
               <>
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                Exporting...
+                書き出しています…
               </>
             ) : (
               <>
                 <FileDown className="mr-2 h-4 w-4" />
-                Export to File
+                ファイルに書き出す
               </>
             )}
           </Button>
