@@ -198,25 +198,19 @@ pub struct Visualization {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_ai_assistant_creation() {
+    #[tokio::test]
+    async fn test_detect_analysis_intent() {
         let assistant = AiAssistant::new();
-        assert!(true); // Basic instantiation test
-    }
-
-    #[test]
-    fn test_detect_analysis_intent() {
-        let assistant = AiAssistant::new();
-        let result = assistant.detect_intent("Show me statistics for the price column");
+        let result = assistant.detect_intent("Show me statistics for the price column").await;
         assert!(result.is_ok());
         let intent = result.unwrap();
         assert!(matches!(intent.intent_type, IntentType::Analysis { .. }));
     }
 
-    #[test]
-    fn test_detect_transformation_intent() {
+    #[tokio::test]
+    async fn test_detect_transformation_intent() {
         let assistant = AiAssistant::new();
-        let result = assistant.detect_intent("Convert all dates to YYYY-MM-DD format");
+        let result = assistant.detect_intent("Convert all dates to YYYY-MM-DD format").await;
         assert!(result.is_ok());
         let intent = result.unwrap();
         assert!(matches!(intent.intent_type, IntentType::Transformation { .. }));

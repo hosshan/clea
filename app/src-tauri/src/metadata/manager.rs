@@ -4,6 +4,7 @@ use std::path::Path;
 use std::collections::HashMap;
 use anyhow::Result;
 use chrono;
+use crate::chat::ChatHistory;
 use crate::commands::csv::SortState;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +43,8 @@ pub struct CsvMetadata {
     pub sort_state: Option<SortState>,
     #[serde(default)]
     pub view_state: Option<ViewState>,
+    #[serde(default)]
+    pub chat_history: Option<ChatHistory>,
 }
 
 impl CsvMetadata {
@@ -70,6 +73,7 @@ impl CsvMetadata {
             last_modified,
             sort_state: None,
             view_state: None,
+            chat_history: None,
         })
     }
 
@@ -91,6 +95,7 @@ impl CsvMetadata {
             last_modified: chrono::Local::now().to_rfc3339(),
             sort_state: None,
             view_state: None,
+            chat_history: None,
         }
     }
 }
@@ -128,6 +133,32 @@ impl MetadataManager {
         Ok(())
     }
 
+    /// CSV 本体の保存に合わせてメタデータを更新する。
+    ///
+    /// 画面から渡されるメタデータは列幅・並べ替え・チャット履歴を持たないため、
+    /// そのまま書くとサイドカーに保存済みの値が消えてしまう。既存の値を引き継ぐ。
+    pub fn save_file_metadata(&mut self, csv_path: &Path, metadata: &CsvMetadata) -> Result<()> {
+        let mut merged = metadata.clone();
+        if let Ok(existing) = self.load_metadata(csv_path) {
+            merged.sort_state = merged.sort_state.or(existing.sort_state);
+            merged.view_state = merged.view_state.or(existing.view_state);
+            merged.chat_history = merged.chat_history.or(existing.chat_history);
+        }
+        self.save_metadata(csv_path, &merged)
+    }
+
+    pub fn save_chat_history(&mut self, csv_path: &Path, history: ChatHistory) -> Result<()> {
+        let mut metadata = self.load_metadata(csv_path)?;
+        metadata.chat_history = Some(history);
+        self.save_metadata(csv_path, &metadata)?;
+        self.metadata_cache = Some(metadata);
+        Ok(())
+    }
+
+    pub fn load_chat_history(&mut self, csv_path: &Path) -> Result<Option<ChatHistory>> {
+        Ok(self.load_metadata(csv_path)?.chat_history)
+    }
+
     fn get_metadata_path(csv_path: &Path) -> std::path::PathBuf {
         let mut meta_path = csv_path.to_path_buf();
         let extension = format!("{}.csvmeta", csv_path.extension().unwrap_or_default().to_string_lossy());
@@ -138,5 +169,41 @@ impl MetadataManager {
     #[allow(dead_code)]
     pub fn get_cached(&self) -> Option<&CsvMetadata> {
         self.metadata_cache.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saving_the_file_keeps_view_state_and_chat_history() {
+        let dir = std::env::temp_dir().join(format!("clea-meta-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let csv = dir.join("a.csv");
+        fs::write(&csv, "x\n1\n").unwrap();
+
+        let mut manager = MetadataManager::new();
+        let mut metadata = manager.load_metadata(&csv).unwrap();
+        metadata.view_state = Some(ViewState {
+            column_widths: HashMap::from([(0, 240.0)]),
+            viewport_range: None,
+            default_column_width: None,
+        });
+        manager.save_metadata(&csv, &metadata).unwrap();
+        let history = ChatHistory::new(csv.to_string_lossy().into_owned());
+        manager.save_chat_history(&csv, history).unwrap();
+
+        // 画面側から来るメタデータ（付加情報なし）で保存
+        let mut from_screen = CsvMetadata::new(&csv).unwrap();
+        from_screen.update_counts(5, 1);
+        manager.save_file_metadata(&csv, &from_screen).unwrap();
+
+        let saved = manager.load_metadata(&csv).unwrap();
+        assert_eq!(saved.row_count, 5);
+        assert_eq!(saved.view_state.unwrap().column_widths[&0], 240.0);
+        assert!(manager.load_chat_history(&csv).unwrap().is_some());
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

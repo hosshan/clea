@@ -278,6 +278,7 @@ mod tests {
                 encoding: "UTF-8".to_string(),
                 delimiter: ",".to_string(),
                 has_headers: true,
+                ..CsvMetadata::from_pasted_data()
             },
         }
     }
@@ -294,7 +295,7 @@ mod tests {
         let result = Exporter::generate_markdown_string(&data, &options).unwrap();
         assert!(result.contains("| Name"));
         assert!(result.contains("| Alice"));
-        assert!(result.contains("|---"));
+        assert!(result.contains("| ---"));
     }
 
     #[test]

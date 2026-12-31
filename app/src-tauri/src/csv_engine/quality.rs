@@ -145,11 +145,11 @@ impl QualityAnalyzer {
     }
 
     fn detect_duplicates(data: &[Vec<String>]) -> DuplicateReport {
-        let mut row_map: HashMap<String, Vec<usize>> = HashMap::new();
+        // 連結した文字列で比べると ["a|b", "c"] と ["a", "b|c"] を取り違えるので、行のまま比べる
+        let mut row_map: HashMap<&Vec<String>, Vec<usize>> = HashMap::new();
 
         for (row_idx, row) in data.iter().enumerate() {
-            let row_key = row.join("|");
-            row_map.entry(row_key).or_insert_with(Vec::new).push(row_idx);
+            row_map.entry(row).or_insert_with(Vec::new).push(row_idx);
         }
 
         let mut duplicate_rows: Vec<DuplicateRow> = row_map
@@ -304,16 +304,23 @@ mod tests {
     }
 
     #[test]
-    fn test_detect_outliers() {
+    fn does_not_confuse_rows_that_look_alike_when_joined() {
         let data = vec![
-            vec!["1".to_string()],
-            vec!["2".to_string()],
-            vec!["3".to_string()],
-            vec!["100".to_string()], // Outlier
+            vec!["a|b".to_string(), "c".to_string()],
+            vec!["a".to_string(), "b|c".to_string()],
         ];
+        assert_eq!(QualityAnalyzer::detect_duplicates(&data).total_duplicates, 0);
+    }
+
+    #[test]
+    fn test_detect_outliers() {
+        // 件数が少なすぎると外れ値自身が標準偏差を押し上げて検出できないため、十分な件数を用意する
+        let mut data: Vec<Vec<String>> = (1..=20).map(|n| vec![n.to_string()]).collect();
+        data.push(vec!["1000".to_string()]); // Outlier
         let headers = vec!["value".to_string()];
 
         let report = QualityAnalyzer::detect_outliers(&data, &headers);
-        assert!(report.total_outliers > 0);
+        assert_eq!(report.total_outliers, 1);
+        assert_eq!(report.outlier_details[0].row_index, 20);
     }
 }

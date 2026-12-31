@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::fs;
 use tauri::State;
-use crate::csv_engine::{reader::CsvReader, writer::CsvWriter};
+use crate::csv_engine::{reader::CsvReader, writer::{has_byte_order_mark, CsvWriter}};
 use crate::csv_engine::reader::CsvData;
 use crate::csv_engine::data_types::{DataType, DataTypeDetector};
 use crate::csv_engine::validation::{ValidationRule, Validator, ValidationError as CustomValidationError};
@@ -11,7 +11,7 @@ use crate::csv_engine::export::{Exporter, ExportOptions};
 use crate::metadata::{CsvMetadata, ViewState};
 use crate::state::AppState;
 use crate::utils::AppError;
-use encoding_rs::{UTF_8, SHIFT_JIS, EUC_JP};
+use encoding_rs::{Encoding, UTF_8, SHIFT_JIS, EUC_JP};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 
@@ -64,14 +64,18 @@ pub async fn save_csv_file(
 ) -> Result<(), AppError> {
     let path = Path::new(&path);
 
+    // 開いたときの文字コードと BOM のまま上書きする
+    let encoding = Encoding::for_label(data.metadata.encoding.as_bytes()).unwrap_or(UTF_8);
     let writer = CsvWriter::new()
-        .with_delimiter(data.metadata.delimiter.as_bytes()[0]);
+        .with_delimiter(data.metadata.delimiter.bytes().next().unwrap_or(b','))
+        .with_encoding(encoding)
+        .with_byte_order_mark(has_byte_order_mark(path));
 
     writer.write_file(path, &data)?;
 
     let mut state = state.lock().await;
     state.current_file = Some(path.to_path_buf());
-    state.metadata_manager.save_metadata(path, &data.metadata)?;
+    state.metadata_manager.save_file_metadata(path, &data.metadata)?;
 
     Ok(())
 }
@@ -123,7 +127,7 @@ pub async fn save_csv_file_as(
 
     let mut state = state.lock().await;
     state.current_file = Some(path.to_path_buf());
-    state.metadata_manager.save_metadata(path, &updated_metadata)?;
+    state.metadata_manager.save_file_metadata(path, &updated_metadata)?;
 
     Ok(())
 }
@@ -1029,4 +1033,18 @@ pub async fn copy_selection_to_clipboard(
         ))?;
 
     Ok(())
+}
+
+/// システムのクリップボードにあるテキストを読む（表計算ソフトや Web の表からの貼り付け用）
+#[tauri::command]
+pub async fn read_clipboard_text() -> Result<String, AppError> {
+    use copypasta::{ClipboardContext, ClipboardProvider};
+    ClipboardContext::new()
+        .and_then(|mut clipboard| clipboard.get_contents())
+        .map_err(|e| {
+            AppError::new(
+                format!("Failed to read the clipboard: {}", e),
+                "CLIPBOARD_ERROR",
+            )
+        })
 }
