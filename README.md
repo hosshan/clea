@@ -8,6 +8,8 @@ Clea is a lightweight yet powerful desktop application designed to handle CSV fi
 
 ## Features
 
+- **Open from Anywhere**: Press `⌃⌥C` in any app to bring Clea up, and again to hide it. The shortcut can be changed, and Clea can start at login
+- **See What You Changed**: Edited cells, added rows and renamed columns are marked until you save. The Changes panel lists every change with its previous value, and each one can be reverted
 - **Fast File Loading**: Efficiently load and process CSV files of various sizes
 - **Intuitive Table View**: Clean, spreadsheet-like interface for viewing and editing data
 - **File Information Panel**: Quick access to file metadata including row count, column count, file size, delimiter, and encoding
@@ -30,7 +32,7 @@ Clea is a lightweight yet powerful desktop application designed to handle CSV fi
 
 ## Technology Stack
 
-- **Backend**: Rust with Tauri v1
+- **Backend**: Rust with Tauri v2
 - **Frontend**: React 19 with TypeScript
 - **UI Components**: shadcn/ui
 - **Styling**: Tailwind CSS
@@ -73,6 +75,20 @@ cd app
 pnpm build          # Build frontend
 pnpm tauri build    # Build release version
 ```
+
+## Test
+
+```bash
+cd app
+pnpm test                        # Frontend unit tests
+cd src-tauri && cargo test       # Backend tests
+```
+
+## Open with the Global Shortcut
+
+- `⌃⌥C` (Control + Option + C) shows Clea from any app. Press it again to hide it.
+- While the shortcut is on, closing the window keeps Clea in the menu bar. Quit with `⌘Q` or from the menu bar.
+- Change the shortcut, turn it off, or start Clea at login from **⋯ → 起動の設定** (`⌘,`).
 
 ## Keyboard Shortcuts
 

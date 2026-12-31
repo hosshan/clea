@@ -22,7 +22,10 @@ pnpm tauri build    # アプリのリリース版ビルド
 
 ### テスト
 ```bash
-cd app/src-tauri
+cd app
+pnpm test           # フロントエンドの単体テスト実行（Vitest）
+
+cd src-tauri
 cargo test          # Rustバックエンドのテスト実行
 cargo clippy        # Rustリンターの実行
 cargo fmt           # Rustコードのフォーマット
@@ -54,7 +57,7 @@ cargo fmt           # Rustコードのフォーマット
 4. **メタデータサイドカー**: CSVメタデータはCSVファイルと並行して`.csvmeta`ファイルに保存
 
 ### 技術スタック
-- **バックエンド**: Tauri v1を使用したRust、`csv`、`polars`、`candle`クレートを使用
+- **バックエンド**: Tauri v2を使用したRust、`csv`、`polars`、`candle`クレートを使用
 - **フロントエンド**: Viteバンドラーを使用したReact 19とTypeScript
 - **UIコンポーネント**: shadcn/ui（Radix UIプリミティブベース）、TanStack Virtual（仮想化用）
 - **スタイリング**: デザインシステムトークンを使用したTailwind CSS
@@ -77,7 +80,7 @@ cargo fmt           # Rustコードのフォーマット
 ## Tauri設定メモ
 
 - **CSP**: セキュリティのため開発では無効化（`null`）
-- **許可されたAPI**: セキュリティのため`shell.open`のみ有効
+- **許可されたAPI**: `app/src-tauri/capabilities/default.json`に列挙（ファイル選択ダイアログとウインドウタイトルのみ）
 - **開発サーバー**: `http://localhost:1420`で実行
 - **バンドルID**: `io.hosshan.clea`
 
