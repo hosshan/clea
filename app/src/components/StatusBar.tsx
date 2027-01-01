@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { cn } from "@/lib/utils";
 import { summarizeInBackground, type SelectionStatistics } from "@/lib/statistics";
 import { selectChanges, selectIsDirty, useCsvStore } from "../store/csvStore";
 
@@ -49,19 +48,15 @@ export function StatusBar({ onShowChanges }: { onShowChanges: () => void }) {
   const filtered = view.rows.length !== data.rows.length;
 
   return (
-    <div className="flex h-8 shrink-0 items-center gap-4 border-t border-border bg-muted/40 px-3 text-xs text-muted-foreground">
+    <div className="flex h-8 shrink-0 items-center gap-4 border-t border-border bg-muted/50 px-3 text-xs text-muted-foreground">
       <button
         type="button"
         onMouseDown={(e) => e.preventDefault()}
         onClick={onShowChanges}
         disabled={isNew || changeCount === 0}
         title={changeCount > 0 ? "変更の一覧を開く" : undefined}
-        className={cn(
-          "flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 font-medium",
-          isDirty ? "bg-modified/20 text-foreground enabled:hover:bg-modified/30" : "text-added"
-        )}
+        className="shrink-0 enabled:hover:underline"
       >
-        <span className={cn("h-2 w-2 rounded-full", isDirty ? "bg-modified" : "bg-added")} />
         {isNew
           ? "まだ保存していません"
           : isDirty
@@ -76,9 +71,7 @@ export function StatusBar({ onShowChanges }: { onShowChanges: () => void }) {
             <span>データの個数 {format(statistics.count)}</span>
             {statistics.numbers ? (
               <>
-                <span className="font-medium text-foreground">
-                  合計 {format(statistics.numbers.sum)}
-                </span>
+                <span>合計 {format(statistics.numbers.sum)}</span>
                 <span>平均 {format(statistics.numbers.average)}</span>
                 <span>最小 {format(statistics.numbers.min)}</span>
                 <span>最大 {format(statistics.numbers.max)}</span>
@@ -91,7 +84,7 @@ export function StatusBar({ onShowChanges }: { onShowChanges: () => void }) {
       </div>
 
       <div className="flex shrink-0 items-center gap-4 tabular-nums">
-        <span className={cn(filtered && "font-medium text-selection")}>
+        <span>
           {filtered
             ? `${format(data.rows.length)}行中 ${format(view.rows.length)}行を表示`
             : `${format(data.rows.length)}行`}{" "}
