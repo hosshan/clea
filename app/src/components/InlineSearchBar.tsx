@@ -1,314 +1,185 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { useCsvStore } from '../store/csvStore';
-import { Input } from './ui/input';
-import { Button } from './ui/Button';
-import { Checkbox } from './ui/checkbox';
-import { Label } from './ui/label';
-import { X, ChevronUp, ChevronDown, Search, Replace, GripVertical } from 'lucide-react';
+import { useEffect, useRef, useState } from "react";
+import { CaseSensitive, ChevronDown, ChevronUp, Regex, WholeWord, X } from "lucide-react";
+import { cn } from "@/lib/utils";
+import { focusGrid } from "@/lib/focus";
+import { useCsvStore } from "../store/csvStore";
+import { Button } from "./ui/Button";
+import { Input } from "./ui/input";
 
 interface InlineSearchBarProps {
-  isOpen: boolean;
+  mode: "search" | "replace";
+  /** 開くたびに変わる番号。すでに開いているときも、入力欄にフォーカスし直すために使う */
+  openedAt: number;
+  onModeChange: (mode: "search" | "replace") => void;
   onClose: () => void;
-  initialMode?: 'search' | 'replace';
 }
 
-export function InlineSearchBar({ isOpen, onClose, initialMode = 'search' }: InlineSearchBarProps) {
-  const {
-    searchQuery,
-    searchResults,
-    currentSearchIndex,
-    searchOptions,
-    setSearchQuery,
-    performSearch,
-    clearSearch,
-    nextSearchResult,
-    previousSearchResult,
-    replaceCurrentResult,
-    replaceAllResults,
-  } = useCsvStore();
+const OPTIONS = [
+  { key: "caseSensitive", label: "大文字と小文字を区別", Icon: CaseSensitive },
+  { key: "wholeWord", label: "単語単位で一致", Icon: WholeWord },
+  { key: "regex", label: "正規表現", Icon: Regex },
+] as const;
 
-  const [mode, setMode] = useState<'search' | 'replace'>(initialMode);
-  const [localQuery, setLocalQuery] = useState(searchQuery);
-  const [replaceText, setReplaceText] = useState('');
-  const [caseSensitive, setCaseSensitive] = useState(searchOptions.caseSensitive);
-  const [wholeWord, setWholeWord] = useState(searchOptions.wholeWord);
-  const [useRegex, setUseRegex] = useState(searchOptions.regex);
-
-  // Dragging state
-  const [position, setPosition] = useState({ x: 0, y: 0 });
-  const [isDragging, setIsDragging] = useState(false);
-  const [dragStart, setDragStart] = useState({ x: 0, y: 0 });
-  const panelRef = useRef<HTMLDivElement>(null);
+/** 検索・置換バー。入力するとすぐに一致箇所を強調する */
+export function InlineSearchBar({ mode, openedAt, onModeChange, onClose }: InlineSearchBarProps) {
+  const { searchQuery, searchResults, currentSearchIndex, searchOptions } = useCsvStore();
+  const store = useCsvStore.getState();
+  const [query, setQuery] = useState(searchQuery);
+  const [replaceText, setReplaceText] = useState("");
+  const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (isOpen) {
-      setMode(initialMode);
-      setLocalQuery(searchQuery);
-      setCaseSensitive(searchOptions.caseSensitive);
-      setWholeWord(searchOptions.wholeWord);
-      setUseRegex(searchOptions.regex);
-    }
-  }, [isOpen, searchQuery, searchOptions, initialMode]);
+    inputRef.current?.select();
+    inputRef.current?.focus();
+  }, [openedAt]);
 
-  const handleSearch = () => {
-    if (!localQuery) return;
-    setSearchQuery(localQuery, { caseSensitive, wholeWord, regex: useRegex });
-    // Small delay to ensure state is updated
-    setTimeout(() => {
-      performSearch();
-    }, 0);
-  };
+  // 入力のたびに全行を調べると重いので、手が止まってから検索する
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      if (query === useCsvStore.getState().searchQuery) return;
+      store.setSearchQuery(query);
+      store.performSearch();
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [query, store]);
 
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter') {
-      if (e.shiftKey) {
-        previousSearchResult();
-      } else {
-        if (localQuery !== searchQuery) {
-          handleSearch();
-        } else {
-          nextSearchResult();
-        }
-      }
-    } else if (e.key === 'Escape') {
-      handleClose();
-    }
-  };
-
-  const handleReplaceCurrent = () => {
-    replaceCurrentResult(replaceText);
-  };
-
-  const handleReplaceAll = () => {
-    replaceAllResults(replaceText);
-  };
-
-  const handleClose = () => {
-    clearSearch();
-    setLocalQuery('');
-    setReplaceText('');
+  const close = () => {
+    store.clearSearch();
     onClose();
+    // バーが消えてから表に戻す
+    requestAnimationFrame(focusGrid);
   };
 
-  // Drag handlers
-  const handleDragStart = (e: React.MouseEvent) => {
-    setIsDragging(true);
-    setDragStart({
-      x: e.clientX - position.x,
-      y: e.clientY - position.y,
-    });
-  };
-
-  useEffect(() => {
-    if (!isDragging) return;
-
-    const handleMouseMove = (e: MouseEvent) => {
-      const newX = e.clientX - dragStart.x;
-      const newY = e.clientY - dragStart.y;
-
-      // Constrain to viewport
-      if (panelRef.current) {
-        const rect = panelRef.current.getBoundingClientRect();
-        const maxX = window.innerWidth - rect.width;
-        const maxY = window.innerHeight - rect.height;
-
-        setPosition({
-          x: Math.max(0, Math.min(newX, maxX)),
-          y: Math.max(0, Math.min(newY, maxY)),
-        });
-      }
-    };
-
-    const handleMouseUp = () => {
-      setIsDragging(false);
-    };
-
-    document.addEventListener('mousemove', handleMouseMove);
-    document.addEventListener('mouseup', handleMouseUp);
-
-    return () => {
-      document.removeEventListener('mousemove', handleMouseMove);
-      document.removeEventListener('mouseup', handleMouseUp);
-    };
-  }, [isDragging, dragStart]);
-
-  // Reset position when opening
-  useEffect(() => {
-    if (isOpen) {
-      setPosition({ x: 0, y: 0 });
+  const move = (backward: boolean) => {
+    if (query !== useCsvStore.getState().searchQuery) {
+      store.setSearchQuery(query);
+      store.performSearch();
+    } else if (searchResults.length > 0) {
+      if (backward) store.previousSearchResult();
+      else store.nextSearchResult();
     }
-  }, [isOpen]);
+  };
 
-  if (!isOpen) return null;
+  const onKeyDown = (event: React.KeyboardEvent) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      close();
+    }
+  };
 
-  const style: React.CSSProperties = position.x === 0 && position.y === 0
-    ? { top: '0.5rem', right: '0.5rem' }
-    : { top: `${position.y}px`, left: `${position.x}px` };
+  const hasResults = searchResults.length > 0;
 
   return (
     <div
-      ref={panelRef}
-      className="absolute z-50 bg-background border border-border rounded-md shadow-lg p-3 min-w-[450px] pointer-events-auto"
-      style={style}
+      role="search"
+      onKeyDown={onKeyDown}
+      className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-border bg-muted/40 px-3 py-1.5"
     >
-      {/* Drag Handle and Mode Toggle */}
-      <div className="flex items-center gap-2 mb-2">
-        <div
-          className="cursor-move p-1 hover:bg-accent rounded"
-          onMouseDown={handleDragStart}
-          title="Drag to move"
-        >
-          <GripVertical className="h-4 w-4 text-muted-foreground" />
-        </div>
+      <div className="flex items-center gap-1">
+        <Input
+          ref={inputRef}
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter" || e.nativeEvent.isComposing || e.keyCode === 229) return;
+            e.preventDefault();
+            move(e.shiftKey);
+          }}
+          placeholder="検索"
+          aria-label="検索する文字"
+          className="h-8 w-56 bg-background"
+        />
+        {OPTIONS.map(({ key, label, Icon }) => (
+          <Button
+            key={key}
+            variant="ghost"
+            size="sm"
+            title={label}
+            aria-label={label}
+            aria-pressed={searchOptions[key]}
+            className={cn("px-2", searchOptions[key] && "bg-selection/15 text-selection")}
+            onClick={() => {
+              store.setSearchQuery(query, { [key]: !searchOptions[key] });
+              store.performSearch();
+            }}
+          >
+            <Icon />
+          </Button>
+        ))}
+        <span className="min-w-20 text-center text-xs tabular-nums text-muted-foreground">
+          {!searchQuery
+            ? ""
+            : hasResults
+              ? `${currentSearchIndex + 1} / ${searchResults.length.toLocaleString()}件`
+              : "見つかりません"}
+        </span>
         <Button
-          variant={mode === 'search' ? 'default' : 'outline'}
+          variant="ghost"
           size="sm"
-          onClick={() => setMode('search')}
+          className="px-2"
+          disabled={!hasResults}
+          onClick={() => move(true)}
+          title="前へ（⇧Enter）"
+          aria-label="前の検索結果"
         >
-          <Search className="h-4 w-4 mr-1" />
-          Find
+          <ChevronUp />
         </Button>
         <Button
-          variant={mode === 'replace' ? 'default' : 'outline'}
+          variant="ghost"
           size="sm"
-          onClick={() => setMode('replace')}
+          className="px-2"
+          disabled={!hasResults}
+          onClick={() => move(false)}
+          title="次へ（Enter）"
+          aria-label="次の検索結果"
         >
-          <Replace className="h-4 w-4 mr-1" />
-          Replace
-        </Button>
-        <div className="flex-1" />
-        <Button variant="ghost" size="sm" onClick={handleClose}>
-          <X className="h-4 w-4" />
+          <ChevronDown />
         </Button>
       </div>
 
-      {/* Search Input */}
-      <div className="flex items-center gap-2 mb-2">
-        <div className="flex-1 relative">
-          <Search className="absolute left-2 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-          <Input
-            value={localQuery}
-            onChange={(e) => setLocalQuery(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder="Find in table..."
-            className="pl-8 pr-20"
-            autoFocus
-          />
-          {searchResults.length > 0 && (
-            <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1 text-xs text-muted-foreground">
-              <span>
-                {currentSearchIndex + 1} / {searchResults.length}
-              </span>
-            </div>
-          )}
-        </div>
+      {mode === "replace" ? (
         <div className="flex items-center gap-1">
+          <Input
+            value={replaceText}
+            onChange={(e) => setReplaceText(e.target.value)}
+            placeholder="置換後の文字"
+            aria-label="置換後の文字"
+            className="h-8 w-56 bg-background"
+          />
           <Button
-            variant="ghost"
+            variant="outline"
             size="sm"
-            onClick={previousSearchResult}
-            disabled={searchResults.length === 0}
-            title="Previous (Shift+Enter)"
+            disabled={!hasResults}
+            onClick={() => store.replaceCurrentResult(replaceText)}
           >
-            <ChevronUp className="h-4 w-4" />
+            置換
           </Button>
           <Button
-            variant="ghost"
+            variant="outline"
             size="sm"
-            onClick={nextSearchResult}
-            disabled={searchResults.length === 0}
-            title="Next (Enter)"
+            disabled={!hasResults}
+            onClick={() => store.replaceAllResults(replaceText)}
           >
-            <ChevronDown className="h-4 w-4" />
+            すべて置換
           </Button>
         </div>
-      </div>
-
-      {/* Replace Input (only in replace mode) */}
-      {mode === 'replace' && (
-        <div className="flex items-center gap-2 mb-2">
-          <div className="flex-1 relative">
-            <Replace className="absolute left-2 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-            <Input
-              value={replaceText}
-              onChange={(e) => setReplaceText(e.target.value)}
-              placeholder="Replace with..."
-              className="pl-8"
-            />
-          </div>
-          <div className="flex items-center gap-1">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={handleReplaceCurrent}
-              disabled={searchResults.length === 0}
-              title="Replace current"
-            >
-              Replace
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={handleReplaceAll}
-              disabled={searchResults.length === 0}
-              title="Replace all"
-            >
-              Replace All
-            </Button>
-          </div>
-        </div>
+      ) : (
+        <Button variant="ghost" size="sm" onClick={() => onModeChange("replace")}>
+          置換も行う
+        </Button>
       )}
 
-      <div className="flex items-center gap-4 text-sm">
-        <div className="flex items-center gap-2">
-          <Checkbox
-            id="case-sensitive-inline"
-            checked={caseSensitive}
-            onCheckedChange={(checked) => {
-              setCaseSensitive(!!checked);
-              if (localQuery) {
-                setSearchQuery(localQuery, { caseSensitive: !!checked, wholeWord, regex: useRegex });
-                setTimeout(() => performSearch(), 0);
-              }
-            }}
-          />
-          <Label htmlFor="case-sensitive-inline" className="text-xs cursor-pointer">
-            Match case
-          </Label>
-        </div>
-        <div className="flex items-center gap-2">
-          <Checkbox
-            id="whole-word-inline"
-            checked={wholeWord}
-            onCheckedChange={(checked) => {
-              setWholeWord(!!checked);
-              if (localQuery) {
-                setSearchQuery(localQuery, { caseSensitive, wholeWord: !!checked, regex: useRegex });
-                setTimeout(() => performSearch(), 0);
-              }
-            }}
-          />
-          <Label htmlFor="whole-word-inline" className="text-xs cursor-pointer">
-            Whole word
-          </Label>
-        </div>
-        <div className="flex items-center gap-2">
-          <Checkbox
-            id="regex-inline"
-            checked={useRegex}
-            onCheckedChange={(checked) => {
-              setUseRegex(!!checked);
-              if (localQuery) {
-                setSearchQuery(localQuery, { caseSensitive, wholeWord, regex: !!checked });
-                setTimeout(() => performSearch(), 0);
-              }
-            }}
-          />
-          <Label htmlFor="regex-inline" className="text-xs cursor-pointer">
-            Regex
-          </Label>
-        </div>
-      </div>
+      <Button
+        variant="ghost"
+        size="sm"
+        className="ml-auto px-2"
+        onClick={close}
+        title="閉じる（Esc）"
+        aria-label="検索を閉じる"
+      >
+        <X />
+      </Button>
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { invoke } from '@tauri-apps/api';
+import { invoke } from '@tauri-apps/api/core';
 import {
   Dialog,
   DialogContent,
@@ -20,6 +20,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { Loader2, AlertCircle, CheckCircle2 } from 'lucide-react';
+import { errorMessage } from '@/hooks/useTauri';
 import type { CsvData } from '@/types/csv';
 
 interface DataTypeDetectionProps {
@@ -70,7 +71,7 @@ export const DataTypeDetection: React.FC<DataTypeDetectionProps> = ({
       });
       setColumnTypes(types);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to detect column types');
+      setError(errorMessage(err));
     } finally {
       setIsDetecting(false);
     }
@@ -78,7 +79,7 @@ export const DataTypeDetection: React.FC<DataTypeDetectionProps> = ({
 
   const handleValidate = async () => {
     if (columnTypes.length === 0) {
-      setError('Please detect column types first');
+      setError('先に列の型を調べてください');
       return;
     }
 
@@ -100,7 +101,7 @@ export const DataTypeDetection: React.FC<DataTypeDetectionProps> = ({
         onValidate(result.errors);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to validate data');
+      setError(errorMessage(err));
     } finally {
       setIsValidating(false);
     }
@@ -125,9 +126,9 @@ export const DataTypeDetection: React.FC<DataTypeDetectionProps> = ({
     <Dialog open={isOpen} onOpenChange={onClose}>
       <DialogContent className="max-w-5xl max-h-[90vh] flex flex-col">
         <DialogHeader className="flex-shrink-0">
-          <DialogTitle>Data Type Detection & Validation</DialogTitle>
+          <DialogTitle>データ型を調べる</DialogTitle>
           <DialogDescription>
-            Analyze column data types and validate data consistency
+            列ごとの型を推定し、型に合わない値を探します
           </DialogDescription>
         </DialogHeader>
 
@@ -142,10 +143,10 @@ export const DataTypeDetection: React.FC<DataTypeDetectionProps> = ({
               {isDetecting ? (
                 <>
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                  Detecting...
+                  調べています…
                 </>
               ) : (
-                'Detect Types'
+                '型を調べる'
               )}
             </Button>
             <Button
@@ -156,10 +157,10 @@ export const DataTypeDetection: React.FC<DataTypeDetectionProps> = ({
               {isValidating ? (
                 <>
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                  Validating...
+                  検査しています…
                 </>
               ) : (
-                'Validate Data'
+                '検査する'
               )}
             </Button>
           </div>
@@ -175,16 +176,16 @@ export const DataTypeDetection: React.FC<DataTypeDetectionProps> = ({
           {/* Column Types Table */}
           {columnTypes.length > 0 && (
             <div className="space-y-2">
-              <h3 className="text-sm font-semibold">Detected Column Types</h3>
+              <h3 className="text-sm font-semibold">推定した型</h3>
               <div className="border rounded-md max-h-64 overflow-hidden">
                 <ScrollArea className="h-64">
                   <Table>
                     <TableHeader>
                       <TableRow>
                         <TableHead className="w-12">#</TableHead>
-                        <TableHead>Column Name</TableHead>
-                        <TableHead>Detected Type</TableHead>
-                        <TableHead>Sample Values</TableHead>
+                        <TableHead>列名</TableHead>
+                        <TableHead>推定した型</TableHead>
+                        <TableHead>値の例</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
@@ -215,12 +216,12 @@ export const DataTypeDetection: React.FC<DataTypeDetectionProps> = ({
           {/* Validation Results */}
           {validationResult && (
             <div className="space-y-2">
-              <h3 className="text-sm font-semibold">Validation Results</h3>
+              <h3 className="text-sm font-semibold">検査の結果</h3>
               {validationResult.is_valid ? (
                 <Alert>
                   <CheckCircle2 className="h-4 w-4" />
                   <AlertDescription>
-                    All data is valid according to the detected types!
+                    すべての値が推定した型に合っています
                   </AlertDescription>
                 </Alert>
               ) : (
@@ -228,7 +229,7 @@ export const DataTypeDetection: React.FC<DataTypeDetectionProps> = ({
                   <Alert variant="destructive">
                     <AlertCircle className="h-4 w-4" />
                     <AlertDescription>
-                      Found {validationResult.errors.length} validation error(s)
+                      型に合わない値が{validationResult.errors.length}件あります
                     </AlertDescription>
                   </Alert>
                   <div className="border rounded-md max-h-64 overflow-hidden">
@@ -236,11 +237,11 @@ export const DataTypeDetection: React.FC<DataTypeDetectionProps> = ({
                       <Table>
                         <TableHeader>
                           <TableRow>
-                            <TableHead>Row</TableHead>
-                            <TableHead>Column</TableHead>
-                            <TableHead>Value</TableHead>
-                            <TableHead>Expected Type</TableHead>
-                            <TableHead>Message</TableHead>
+                            <TableHead>行</TableHead>
+                            <TableHead>列</TableHead>
+                            <TableHead>値</TableHead>
+                            <TableHead>想定する型</TableHead>
+                            <TableHead>内容</TableHead>
                           </TableRow>
                         </TableHeader>
                         <TableBody>

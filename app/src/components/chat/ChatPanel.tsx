@@ -1,7 +1,7 @@
 // ChatPanel component - main chat interface for AI assistant
 import { useState, useRef, useEffect, useCallback, useMemo } from "react";
-import { invoke } from "@tauri-apps/api/tauri";
-import { listen } from "@tauri-apps/api/event";
+import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { Bot, Send, Loader2, X } from "lucide-react";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/input";
@@ -132,7 +132,7 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
 
   // Listen for progress events
   useEffect(() => {
-    const unlisten = listen<any>("script-progress", (event) => {
+    const unlisten = getCurrentWebviewWindow().listen<any>("script-progress", (event) => {
       // Event payload structure: { executionId, progress: { ... } }
       const progressData = event.payload.progress || event.payload;
       setExecutionProgress(progressData);
@@ -141,13 +141,13 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
       // Get current messages from store to avoid stale closure
       const currentMessages = useChatStore.getState().messages;
       const executionId = event.payload.executionId || progressData.executionId;
-      const currentStep = progressData.currentStep || progressData.current_step || "Processing...";
+      const currentStep = progressData.currentStep || progressData.current_step || "処理しています…";
 
       // Update progress message
       const progressMessage: ChatMessage = {
         id: `progress-${executionId}`,
         role: "assistant",
-        content: `Processing: ${currentStep}`,
+        content: `処理中: ${currentStep}`,
         timestamp: new Date().toISOString(),
         metadata: {
           messageType: "progress",
@@ -185,7 +185,7 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
       const errorMessage: ChatMessage = {
         id: `error-${Date.now()}`,
         role: "assistant",
-        content: "Input is too long. Please keep your prompt under 2000 characters.",
+        content: "入力が長すぎます。2000文字以内にしてください。",
         timestamp: new Date().toISOString(),
         metadata: {
           messageType: "error",
@@ -251,8 +251,8 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
         role: "assistant",
         content:
           scriptType === "transformation"
-            ? "I've generated a transformation script. Please review it and approve to execute."
-            : "I've generated an analysis script. It will be executed automatically.",
+            ? "変換スクリプトを作成しました。内容を確認して実行してください。"
+            : "分析スクリプトを作成しました。このまま実行します。",
         timestamp: new Date().toISOString(),
         script,
         metadata: {
@@ -276,17 +276,17 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
       console.error("Failed to generate script:", error);
 
       // Improve error message based on error type
-      let errorMessageText = "Failed to generate script. ";
+      let errorMessageText = "スクリプトを作成できませんでした。";
       if (error instanceof Error) {
         const errorStr = error.message.toLowerCase();
         if (errorStr.includes("api key") || errorStr.includes("authentication")) {
-          errorMessageText += "Please check your API key configuration in settings.";
+          errorMessageText += "API キーの設定を確認してください。";
         } else if (errorStr.includes("network") || errorStr.includes("fetch")) {
-          errorMessageText += "Network error. Please check your internet connection.";
+          errorMessageText += "インターネット接続を確認してください。";
         } else if (errorStr.includes("timeout")) {
-          errorMessageText += "Request timed out. Please try again.";
+          errorMessageText += "時間切れになりました。もう一度お試しください。";
         } else if (errorStr.includes("rate limit")) {
-          errorMessageText += "Rate limit exceeded. Please wait a moment and try again.";
+          errorMessageText += "利用回数の上限に達しました。少し待ってからお試しください。";
         } else {
           errorMessageText += error.message;
         }
@@ -394,7 +394,7 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
         console.log("[ChatPanel] Error detected in result, message:", result.message);
         console.log("[ChatPanel] Error detected, attempting auto-fix");
         const errorMessage =
-          (result as { type: "error"; message: string }).message || "Script execution failed.";
+          (result as { type: "error"; message: string }).message || "スクリプトの実行に失敗しました。";
 
         // Try to auto-fix the script (max 2 retries)
         const retryCount = script.executionResult?.retryCount || 0;
@@ -471,7 +471,7 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
             const fixMessage: ChatMessage = {
               id: `fix-attempt-${Date.now()}`,
               role: "assistant",
-              content: `Script execution failed. Attempting to fix the script automatically (attempt ${retryCount + 1}/2)...`,
+              content: `実行に失敗したため、スクリプトを自動で直しています（${retryCount + 1}/2回目）…`,
               timestamp: new Date().toISOString(),
               metadata: {
                 messageType: "error",
@@ -653,7 +653,7 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
           if ((executeResponse as any).unifiedChanges && (executeResponse as any).unifiedChanges.length > 0) {
             console.log("[ChatPanel] Applying unified changes:", (executeResponse as any).unifiedChanges.length);
             const newData = applyUnifiedChanges(currentData, (executeResponse as any).unifiedChanges);
-            useCsvStore.getState().replaceAll(newData, "AI transformation");
+            useCsvStore.getState().replaceAll(newData, "AI で変換");
             console.log("[ChatPanel] Unified transformation changes applied successfully");
           }
           // Fall back to legacy format
@@ -676,7 +676,7 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
             });
 
             console.log(`[ChatPanel] Applied ${appliedCount} out of ${executeResponse.changes.length} changes`);
-            useCsvStore.getState().replaceAll(newData, "AI transformation");
+            useCsvStore.getState().replaceAll(newData, "AI で変換");
             console.log("[ChatPanel] Legacy transformation changes applied successfully");
           } else {
             console.log("[ChatPanel] No changes to apply");
@@ -689,7 +689,7 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
       }
 
       // Handle summary - it might be a string, object, or array
-      let content = "Transformation completed successfully!";
+      let content = "変換が終わりました。";
       if (isAnalysis && "summary" in successResult) {
         const summaryValue = (successResult as { type: "analysis"; summary: any; details: any })
           .summary;
@@ -704,7 +704,7 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
       } else if (isTransformation) {
         // For transformations, show the number of changes applied
         const changeCount = (executeResponse as any).unifiedChanges?.length || executeResponse.changes?.length || 0;
-        content = `Transformation completed! Applied ${changeCount} change(s) to your data.`;
+        content = `変換が終わりました。${changeCount}件の変更を表に反映しました。`;
       }
 
       console.log(
@@ -774,20 +774,20 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
       console.error("[ChatPanel] Error details:", JSON.stringify(error, null, 2));
 
       // Improve error message based on error type
-      let errorMessageText = "Script execution failed. ";
+      let errorMessageText = "スクリプトの実行に失敗しました。";
       if (error instanceof Error) {
         const errorStr = error.message.toLowerCase();
         console.log("[ChatPanel] Error message:", error.message);
         if (errorStr.includes("security") || errorStr.includes("validation")) {
           errorMessageText +=
-            "The script contains potentially unsafe operations and was blocked for security reasons.";
+            "安全でない可能性のある処理が含まれていたため、実行を止めました。";
         } else if (errorStr.includes("python") || errorStr.includes("syntax")) {
-          errorMessageText += "Python syntax error. The generated script may need to be reviewed.";
+          errorMessageText += "スクリプトの構文に誤りがあります。内容を確認してください。";
         } else if (errorStr.includes("timeout") || errorStr.includes("cancelled")) {
-          errorMessageText += "Execution was cancelled or timed out.";
+          errorMessageText += "実行が中止されたか、時間切れになりました。";
         } else if (errorStr.includes("permission") || errorStr.includes("access")) {
           errorMessageText +=
-            "Permission denied. The script may be trying to access restricted resources.";
+            "許可されていない場所にアクセスしようとしたため、実行できませんでした。";
         } else {
           errorMessageText += error.message;
         }
@@ -958,7 +958,7 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
           )}
         </div>
         <p className="text-xs text-muted-foreground mt-1">
-          Ask questions about your data or request transformations
+          データについて質問したり、変換を頼んだりできます
         </p>
       </div>
 
@@ -967,22 +967,22 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
         {messageCount === 0 && (
           <div className="h-full flex flex-col items-center justify-center text-center p-4">
             <Bot className="w-12 h-12 text-muted-foreground mb-3" />
-            <h3 className="font-medium mb-2">Welcome to AI Assistant</h3>
+            <h3 className="font-medium mb-2">やりたいことを文章で頼めます</h3>
             <p className="text-sm text-muted-foreground mb-4 max-w-sm">
-              I can help you analyze your CSV data or transform it. Try asking:
+              たとえば、次のように頼めます。
             </p>
             <div className="space-y-2 text-xs text-left">
               <Badge variant="secondary" className="block">
-                "Show me statistics for the price column"
+                「売上の列を集計して」
               </Badge>
               <Badge variant="secondary" className="block">
-                "Find duplicate rows"
+                「重複した行を探して」
               </Badge>
               <Badge variant="secondary" className="block">
-                "Convert all dates to YYYY-MM-DD format"
+                「日付を YYYY-MM-DD にそろえて」
               </Badge>
               <Badge variant="secondary" className="block">
-                "Fill missing values with mean"
+                「空欄を平均値で埋めて」
               </Badge>
             </div>
           </div>
@@ -1003,7 +1003,7 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
         {isGenerating && (
           <div className="flex items-center gap-2 text-muted-foreground text-sm p-3 bg-muted/50 rounded-lg">
             <Loader2 className="w-4 h-4 animate-spin" />
-            <span>Generating script...</span>
+            <span>スクリプトを作成しています…</span>
           </div>
         )}
 
@@ -1011,7 +1011,7 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
         {isExecuting && !executionProgress && (
           <div className="flex items-center gap-2 text-muted-foreground text-sm p-3 bg-muted/50 rounded-lg">
             <Loader2 className="w-4 h-4 animate-spin" />
-            <span>Executing script...</span>
+            <span>スクリプトを実行しています…</span>
           </div>
         )}
       </div>
@@ -1026,7 +1026,7 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
               className="flex-1"
               size="sm"
             >
-              Approve & Execute
+              承認して実行
             </Button>
             <Button
               onClick={() => useChatStore.getState().setPendingScript(null)}
@@ -1034,7 +1034,7 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
               variant="outline"
               size="sm"
             >
-              Cancel
+              キャンセル
             </Button>
           </div>
         </div>
@@ -1047,7 +1047,7 @@ export function ChatPanel({ onClose }: ChatPanelProps) {
             value={input}
             onChange={(e) => setInput(e.target.value)}
             placeholder={
-              data ? "Ask me anything about your data..." : "Please open a CSV file first..."
+              data ? "例: 重複した行を探して" : "先に CSV ファイルを開いてください"
             }
             disabled={isGenerating || isExecuting || !data}
             className="flex-1"

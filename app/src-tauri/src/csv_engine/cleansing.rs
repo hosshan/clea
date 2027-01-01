@@ -94,13 +94,8 @@ impl DataCleanser {
         let modifications = Vec::new();
 
         data.retain(|row| {
-            let key = row.join("|");
-            if seen.contains(&key) {
-                false
-            } else {
-                seen.insert(key);
-                true
-            }
+            // 連結した文字列で比べると ["a|b", "c"] と ["a", "b|c"] を取り違えるので、行のまま比べる
+            seen.insert(row.clone())
         });
 
         let rows_removed = original_len - data.len();

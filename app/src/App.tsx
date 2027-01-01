@@ -1,449 +1,370 @@
-import { useEffect, useState, useCallback } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { FileDown, Loader2 } from "lucide-react";
 import { Toolbar } from "./components/layout/Toolbar";
-import { Sidebar } from "./components/layout/Sidebar";
+import { Sidebar, type SidebarTab } from "./components/layout/Sidebar";
 import { CsvTable } from "./components/csv/CsvTable";
-import { SaveDialog } from "./components/SaveDialog";
-import { FileOpenDialog } from "./components/FileOpenDialog";
-import { NewFileDialog } from "./components/NewFileDialog";
-import { SelectionStatistics } from "./components/SelectionStatistics";
+import { EditBar } from "./components/csv/EditBar";
+import { FilterBar } from "./components/filtering/FilterBar";
 import { InlineSearchBar } from "./components/InlineSearchBar";
-import { useCsvStore } from "./store/csvStore";
-import { useTauri } from "./hooks/useTauri";
-import { Loader2, ChevronLeft, ChevronRight } from "lucide-react";
-import { Button } from "./components/ui/Button";
-import { Progress } from "./components/ui/progress";
-import type { SaveOptions } from "./hooks/useTauri";
-import { listen } from "@tauri-apps/api/event";
+import { LaunchSettingsDialog } from "./components/LaunchSettingsDialog";
+import { SaveDialog } from "./components/SaveDialog";
+import { ShortcutHelpDialog } from "./components/ShortcutHelpDialog";
+import { StatusBar } from "./components/StatusBar";
+import { Toast } from "./components/Toast";
+import { UnsavedDialog } from "./components/UnsavedDialog";
+import { WelcomeScreen } from "./components/WelcomeScreen";
+import { errorMessage, tauriAPI, type SaveOptions } from "./hooks/useTauri";
+import { fileNameOf, forgetFile, rememberFile } from "./lib/recentFiles";
+import { selectIsDirty, useCsvStore } from "./store/csvStore";
+
+/** 今のファイルを手放す操作。未保存の変更があれば、確認してから実行する */
+type LeaveAction =
+  | { kind: "open"; path: string }
+  | { kind: "new" }
+  | { kind: "paste" }
+  | { kind: "close"; quit: boolean };
+
+const LEAVE_LABELS: Record<LeaveAction["kind"], string> = {
+  open: "別のファイルを開く",
+  new: "新しいファイルを作る",
+  paste: "コピーした表を開く",
+  close: "閉じる",
+};
+
+const ENCODING_NAMES = { utf8: "UTF-8", shift_jis: "Shift_JIS", euc_jp: "EUC-JP" };
+
+const SIDEBAR_KEY = "clea.sidebar";
+
+function savedSidebar(): { open: boolean; tab: SidebarTab } {
+  const [state, tab] = (localStorage.getItem(SIDEBAR_KEY) ?? "").split(":");
+  return {
+    open: state === "open",
+    tab: tab === "info" || tab === "ai" ? tab : "changes",
+  };
+}
 
 function App() {
-  const {
-    data,
-    currentFilePath,
-    hasUnsavedChanges,
-    isLoading,
-    loadingProgress,
-    error,
-    setData,
-    setCurrentFilePath,
-    markSaved,
-    setError,
-    setLoading,
-    createNewCsv,
-  } = useCsvStore();
-  const tauriAPI = useTauri();
-  const [showSaveDialog, setShowSaveDialog] = useState(false);
-  const [saveMode, setSaveMode] = useState<"save" | "saveAs">("save");
-  const [isSearchOpen, setIsSearchOpen] = useState(false);
-  const [searchMode, setSearchMode] = useState<"search" | "replace">("search");
-  const [showFileOpenDialog, setShowFileOpenDialog] = useState(false);
-  const [pendingFilePath, setPendingFilePath] = useState<string | null>(null);
-  const [showNewFileDialog, setShowNewFileDialog] = useState(false);
-  const [shouldCreateNewAfterSave, setShouldCreateNewAfterSave] =
-    useState(false);
-  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
-  const [sidebarWidth, setSidebarWidth] = useState(320);
-  const [isSidebarResizing, setIsSidebarResizing] = useState(false);
+  const hasData = useCsvStore((s) => s.data !== null);
+  const currentFilePath = useCsvStore((s) => s.currentFilePath);
+  const isLoading = useCsvStore((s) => s.isLoading);
+  // 入力途中の値も、閉じると失われるので未保存に含める
+  const isDirty = useCsvStore(
+    (s) => selectIsDirty(s) || (s.editingCell !== null && s.editDraft !== s.editingCell.value)
+  );
+  const store = useCsvStore.getState();
 
-  const handleFileOpen = useCallback(
-    async (filePath: string) => {
-      try {
-        console.log("Opening file:", filePath);
-        setLoading(true);
-        const csvData = await tauriAPI.openCsvFile(filePath);
-        console.log("CSV data loaded:", csvData);
-        setData(csvData, filePath);
-        setCurrentFilePath(filePath);
-        setLoading(false);
-      } catch (error) {
-        console.error("Error opening file:", error);
-        setError(`Failed to open file: ${error}`);
-        setLoading(false);
-      }
-    },
-    [tauriAPI, setData, setCurrentFilePath, setError, setLoading]
+  const [leaving, setLeaving] = useState<LeaveAction | null>(null);
+  const [saveDialogOpen, setSaveDialogOpen] = useState(false);
+  /** 名前を付けて保存したあとに続ける操作 */
+  const afterSave = useRef<LeaveAction | null>(null);
+  const [search, setSearch] = useState<{ mode: "search" | "replace"; openedAt: number } | null>(
+    null
+  );
+  const [launchSettingsOpen, setLaunchSettingsOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [sidebar, setSidebar] = useState(savedSidebar);
+  const [isDropTarget, setIsDropTarget] = useState(false);
+
+  const fileName = currentFilePath ? fileNameOf(currentFilePath) : "無題";
+
+  const reportError = useCallback(
+    (message: string, error: unknown) =>
+      useCsvStore.getState().notify(`${message}: ${errorMessage(error)}`, { tone: "error" }),
+    []
   );
 
-  // Listen for file open events from macOS
-  useEffect(() => {
-    const setupListener = async () => {
-      const unlisten = await listen<string>("open-file", async (event) => {
-        const filePath = event.payload;
-        console.log("Received open-file event in React:", filePath);
+  // ---- ファイルを開く・閉じる ----
 
-        // Check if there's already a file open
-        if (data && currentFilePath) {
-          console.log("File already open, showing dialog");
-          // Show confirmation dialog
-          setPendingFilePath(filePath);
-          setShowFileOpenDialog(true);
-        } else {
-          console.log("No file open, opening directly");
-          // No file open, directly open the new file
-          await handleFileOpen(filePath);
+  const leave = useCallback(
+    async (action: LeaveAction) => {
+      const store = useCsvStore.getState();
+      setLeaving(null);
+      switch (action.kind) {
+        case "open":
+          store.setLoading(true);
+          try {
+            const data = await tauriAPI.openCsvFile(action.path);
+            setSearch(null);
+            await store.loadFile(data, action.path);
+            rememberFile(action.path);
+          } catch (error) {
+            forgetFile(action.path);
+            reportError("ファイルを開けませんでした", error);
+          } finally {
+            store.setLoading(false);
+          }
+          return;
+        case "new":
+          setSearch(null);
+          store.createNewCsv();
+          return;
+        case "paste": {
+          const text = await tauriAPI.readClipboardText();
+          if (!text.trim()) return store.notify("クリップボードに表がありません");
+          try {
+            const data = await tauriAPI.parseCsvFromText(text);
+            setSearch(null);
+            store.loadPasted(data);
+          } catch (error) {
+            reportError("貼り付けた内容を表として読めませんでした", error);
+          }
+          return;
         }
-      });
-
-      return unlisten;
-    };
-
-    let unlistenFn: (() => void) | null = null;
-
-    setupListener().then((fn) => {
-      unlistenFn = fn;
-    });
-
-    return () => {
-      if (unlistenFn) {
-        unlistenFn();
+        case "close":
+          return tauriAPI.finishClose(action.quit);
       }
-    };
-  }, [data, currentFilePath, handleFileOpen]);
+    },
+    [reportError]
+  );
 
-  const handleSave = useCallback(async () => {
-    if (!data) return;
+  const requestLeave = useCallback(
+    (action: LeaveAction) => {
+      const store = useCsvStore.getState();
+      store.commitEditing();
+      if (selectIsDirty(useCsvStore.getState())) setLeaving(action);
+      else void leave(action);
+    },
+    [leave]
+  );
 
-    try {
-      if (currentFilePath) {
-        await tauriAPI.saveCsvFile(currentFilePath, data);
-        markSaved();
-      } else {
-        setSaveMode("saveAs");
-        setShowSaveDialog(true);
+  const openFile = useCallback(async () => {
+    const path = await tauriAPI.openFileDialog();
+    if (path) requestLeave({ kind: "open", path });
+  }, [requestLeave]);
+
+  const openInNewWindow = useCallback(
+    async (path: string | null) => {
+      if (!path) return;
+      try {
+        await tauriAPI.openFileInNewWindow(path);
+        rememberFile(path);
+      } catch (error) {
+        reportError("新しいウインドウで開けませんでした", error);
       }
-    } catch (error) {
-      setError(String(error));
-    }
-  }, [data, currentFilePath, tauriAPI, markSaved, setError]);
+    },
+    [reportError]
+  );
 
-  const handleSaveAs = useCallback(
-    async (options?: SaveOptions) => {
+  // ---- 保存 ----
+
+  const askSaveLocation = useCallback((next: LeaveAction | null) => {
+    useCsvStore.getState().commitEditing();
+    afterSave.current = next;
+    setSaveDialogOpen(true);
+  }, []);
+
+  const save = useCallback(
+    async (next: LeaveAction | null = null) => {
+      const store = useCsvStore.getState();
+      store.commitEditing();
+      const { data, currentFilePath: path } = useCsvStore.getState();
+      setLeaving(null);
       if (!data) return;
-
+      if (!path) return askSaveLocation(next);
       try {
-        const defaultName = currentFilePath
-          ? currentFilePath
-              .split("/")
-              .pop()
-              ?.replace(/\.[^/.]+$/, "")
-          : "untitled";
-
-        const filePath = await tauriAPI.saveFileDialog(
-          `${defaultName}.${options?.format || "csv"}`,
-          options?.format || "csv"
-        );
-
-        if (filePath) {
-          if (options) {
-            await tauriAPI.saveCsvFileAs(filePath, data, options);
-          } else {
-            await tauriAPI.saveCsvFile(filePath, data);
-          }
-          setCurrentFilePath(filePath);
-          markSaved();
-
-          // 保存後に新規作成するフラグが設定されている場合
-          if (shouldCreateNewAfterSave) {
-            createNewCsv();
-            setShouldCreateNewAfterSave(false);
-          }
-        }
+        await tauriAPI.saveCsvFile(path, data);
+        store.markSaved(data, path);
+        if (next) await leave(next);
+        else store.notify("保存しました");
       } catch (error) {
-        setError(String(error));
-        setShouldCreateNewAfterSave(false);
-      } finally {
-        setShowSaveDialog(false);
+        reportError("保存できませんでした", error);
       }
     },
-    [
-      data,
-      currentFilePath,
-      tauriAPI,
-      setCurrentFilePath,
-      markSaved,
-      setError,
-      shouldCreateNewAfterSave,
-      createNewCsv,
-    ]
+    [askSaveLocation, leave, reportError]
   );
 
-  const handleOpenFile = useCallback(async () => {
-    const filePath = await tauriAPI.openFileDialog();
-    if (filePath) {
-      // If a file is already open, show confirmation dialog
-      if (data && currentFilePath) {
-        setPendingFilePath(filePath);
-        setShowFileOpenDialog(true);
-      } else {
-        // No file open, directly open the new file
-        await handleFileOpen(filePath);
-      }
-    }
-  }, [data, currentFilePath, tauriAPI, handleFileOpen]);
-
-  const handlePaste = useCallback(
-    async (text: string) => {
-      try {
-        console.log("Pasting CSV text:", text.substring(0, 100));
-        const csvData = await tauriAPI.parseCsvFromText(text);
-        console.log("CSV data parsed:", csvData);
-        setData(csvData, undefined);
-        setCurrentFilePath(null);
-      } catch (error) {
-        console.error("Error parsing pasted CSV:", error);
-        setError(`Failed to parse pasted CSV: ${error}`);
-      }
-    },
-    [tauriAPI, setData, setCurrentFilePath, setError]
-  );
-
-  const handleNewCsv = useCallback(() => {
-    // 未保存の変更がある場合は確認ダイアログを表示
-    if (hasUnsavedChanges && data) {
-      setShowNewFileDialog(true);
-    } else {
-      // 変更がない場合は直接新規作成
-      createNewCsv();
-    }
-  }, [hasUnsavedChanges, data, createNewCsv]);
-
-  const handleNewCsvAfterSave = useCallback(async () => {
-    // 保存してから新規作成
+  const saveAs = async (options: SaveOptions) => {
+    const { data, currentFilePath: current } = useCsvStore.getState();
     if (!data) return;
-
+    const next = afterSave.current;
+    const format = options.format ?? "csv";
+    const baseName = current ? fileNameOf(current).replace(/\.[^.]+$/, "") : "無題";
     try {
-      if (currentFilePath) {
-        // 既存ファイルに保存
-        await tauriAPI.saveCsvFile(currentFilePath, data);
-        markSaved();
-        createNewCsv();
-        setShowNewFileDialog(false);
-      } else {
-        // 新規ファイルとして保存（保存後に新規作成するフラグを設定）
-        setShouldCreateNewAfterSave(true);
-        setSaveMode("saveAs");
-        setShowNewFileDialog(false);
-        setShowSaveDialog(true);
-      }
+      const path = await tauriAPI.saveFileDialog(`${baseName}.${format}`, format);
+      if (!path) return;
+      setSaveDialogOpen(false);
+      await tauriAPI.saveCsvFileAs(path, data, options);
+      store.markSaved(data, path, {
+        path,
+        filename: fileNameOf(path),
+        delimiter: format === "tsv" ? "\t" : ",",
+        encoding: ENCODING_NAMES[options.encoding ?? "utf8"],
+      });
+      rememberFile(path);
+      if (next) await leave(next);
+      else store.notify("保存しました");
     } catch (error) {
-      setError(String(error));
-      setShouldCreateNewAfterSave(false);
+      reportError("保存できませんでした", error);
     }
-  }, [data, currentFilePath, tauriAPI, markSaved, createNewCsv, setError]);
+  };
 
-  const handleNewCsvDiscard = useCallback(() => {
-    // 保存せずに新規作成
-    createNewCsv();
-    setShowNewFileDialog(false);
-  }, [createNewCsv]);
+  // ---- アプリ本体とのやり取り ----
 
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key === "s") {
-        e.preventDefault();
-        handleSave();
-      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key === "s") {
-        e.preventDefault();
-        setSaveMode("saveAs");
-        setShowSaveDialog(true);
-      } else if ((e.metaKey || e.ctrlKey) && e.key === "f") {
-        e.preventDefault();
-        setSearchMode("search");
-        setIsSearchOpen(true);
-      } else if ((e.metaKey || e.ctrlKey) && e.key === "r") {
-        e.preventDefault();
-        setSearchMode("replace");
-        setIsSearchOpen(true);
-      } else if ((e.metaKey || e.ctrlKey) && e.key === "o") {
-        e.preventDefault();
-        handleOpenFile();
-      } else if ((e.metaKey || e.ctrlKey) && e.key === "n") {
-        e.preventDefault();
-        handleNewCsv();
-      }
+    const appWindow = getCurrentWebviewWindow();
+    const openPending = async () => {
+      const paths = await tauriAPI.takePendingFiles();
+      const path = paths.pop();
+      if (path) requestLeave({ kind: "open", path });
     };
-
-    const handlePasteEvent = (e: ClipboardEvent) => {
-      // Only handle paste when no file is open
-      if (!data || !currentFilePath) {
-        const text = e.clipboardData?.getData("text/plain");
-        if (text && text.trim()) {
-          e.preventDefault();
-          handlePaste(text);
-        }
-      }
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-    window.addEventListener("paste", handlePasteEvent);
+    const listeners = [
+      appWindow.listen("open-file", () => void openPending()),
+      appWindow.listen<{ quit: boolean }>("confirm-close", ({ payload }) =>
+        requestLeave({ kind: "close", quit: payload.quit })
+      ),
+      appWindow.listen("open-launch-settings", () => setLaunchSettingsOpen(true)),
+      appWindow.onDragDropEvent(({ payload }) => {
+        setIsDropTarget(payload.type === "enter" || payload.type === "over");
+      }),
+    ];
+    // 画面の準備ができる前に届いていたファイルを開く
+    void Promise.all(listeners).then(openPending);
     return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-      window.removeEventListener("paste", handlePasteEvent);
+      listeners.forEach((listener) => void listener.then((unlisten) => unlisten()));
     };
-  }, [
-    handleSave,
-    handleOpenFile,
-    handlePaste,
-    handleNewCsv,
-    data,
-    currentFilePath,
-  ]);
+  }, [requestLeave]);
 
   useEffect(() => {
-    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (hasUnsavedChanges) {
-        e.preventDefault();
-        e.returnValue = "";
+    void tauriAPI.setUnsaved(isDirty);
+  }, [isDirty]);
+
+  useEffect(() => {
+    const title = hasData ? `${isDirty ? "● " : ""}${fileName} — Clea` : "Clea";
+    void getCurrentWebviewWindow().setTitle(title);
+  }, [hasData, isDirty, fileName]);
+
+  useEffect(() => {
+    localStorage.setItem(SIDEBAR_KEY, `${sidebar.open ? "open" : "closed"}:${sidebar.tab}`);
+  }, [sidebar]);
+
+  // ---- 画面全体のショートカット ----
+
+  const isDialogOpen = leaving !== null || saveDialogOpen || launchSettingsOpen || helpOpen;
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || isDialogOpen) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      const actions: Record<string, () => void> = {
+        s: () => (event.shiftKey ? askSaveLocation(null) : void save()),
+        o: () => void openFile(),
+        n: () => requestLeave({ kind: "new" }),
+        f: () => setSearch({ mode: "search", openedAt: Date.now() }),
+        r: () => setSearch({ mode: "replace", openedAt: Date.now() }),
+        ",": () => setLaunchSettingsOpen(true),
+        "/": () => setHelpOpen(true),
+      };
+      if (!hasData) {
+        delete actions.s;
+        delete actions.f;
+        delete actions.r;
+        actions.v = () => requestLeave({ kind: "paste" });
       }
+      const action = actions[event.key.toLowerCase()];
+      if (!action) return;
+      event.preventDefault();
+      action();
     };
-
-    window.addEventListener("beforeunload", handleBeforeUnload);
-    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
-  }, [hasUnsavedChanges]);
-
-  const handleOpenInCurrentWindow = useCallback(async () => {
-    if (pendingFilePath) {
-      await handleFileOpen(pendingFilePath);
-      setPendingFilePath(null);
-      setShowFileOpenDialog(false);
-    }
-  }, [pendingFilePath, handleFileOpen]);
-
-  const handleOpenInNewWindow = useCallback(async () => {
-    if (pendingFilePath) {
-      try {
-        await tauriAPI.openFileInNewWindow(pendingFilePath);
-        setPendingFilePath(null);
-        setShowFileOpenDialog(false);
-      } catch (error) {
-        setError(`Failed to open file in new window: ${error}`);
-      }
-    }
-  }, [pendingFilePath, tauriAPI, setError]);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [askSaveLocation, hasData, isDialogOpen, openFile, requestLeave, save]);
 
   return (
-    <div className="h-screen flex flex-col bg-background text-foreground">
-      {/* Toolbar */}
+    <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
       <Toolbar
-        onSave={handleSave}
-        onSaveAs={() => {
-          setSaveMode("saveAs");
-          setShowSaveDialog(true);
-        }}
-        onOpenSearch={() => setIsSearchOpen(true)}
-        onNewCsv={handleNewCsv}
+        isDirty={isDirty}
+        onNew={() => requestLeave({ kind: "new" })}
+        onOpen={() => void openFile()}
+        onOpenInNewWindow={() => void tauriAPI.openFileDialog().then(openInNewWindow)}
+        onSave={() => void save()}
+        onSaveAs={() => askSaveLocation(null)}
+        onSearch={() => setSearch({ mode: "search", openedAt: Date.now() })}
+        onShowChanges={() =>
+          setSidebar((s) =>
+            s.open && s.tab === "changes" ? { ...s, open: false } : { open: true, tab: "changes" }
+          )
+        }
+        onLaunchSettings={() => setLaunchSettingsOpen(true)}
+        onShortcutHelp={() => setHelpOpen(true)}
+        sidebarOpen={sidebar.open}
+        onToggleSidebar={() => setSidebar((s) => ({ ...s, open: !s.open }))}
       />
 
-      {/* Main Content Area */}
-      <div className="flex-1 flex overflow-hidden relative">
-        {/* Sidebar */}
-        <Sidebar
-          isOpen={isSidebarOpen}
-          onWidthChange={setSidebarWidth}
-          onResizingChange={setIsSidebarResizing}
-        />
-
-        {/* Sidebar Toggle Button */}
-        {!isSidebarResizing && (
-          <Button
-            variant="ghost"
-            size="icon"
-            className="absolute top-1/2 -translate-y-1/2 z-20 h-6 w-6 rounded-full border border-border bg-background shadow-sm hover:bg-accent transition-all duration-300"
-            style={{
-              left: isSidebarOpen ? `${sidebarWidth}px` : "0",
-              transform: "translate(-50%, -50%)",
-            }}
-            onClick={() => setIsSidebarOpen(!isSidebarOpen)}
-            aria-label={
-              isSidebarOpen ? "サイドバーを折りたたむ" : "サイドバーを展開"
-            }
-          >
-            {isSidebarOpen ? (
-              <ChevronLeft className="h-4 w-4" />
-            ) : (
-              <ChevronRight className="h-4 w-4" />
-            )}
-          </Button>
-        )}
-
-        {/* CSV Table */}
-        <div className="flex-1 bg-background flex flex-col overflow-hidden">
-          {isLoading && (
-            <div className="absolute inset-0 bg-background/80 backdrop-blur-sm z-50 flex items-center justify-center">
-              <div className="flex flex-col items-center gap-4 text-foreground w-80">
-                <Loader2 className="w-6 h-6 animate-spin" />
-                <span>Loading CSV file...</span>
-                <div className="w-full">
-                  <Progress value={loadingProgress} className="h-2" />
-                  <div className="text-xs text-muted-foreground mt-1 text-center">
-                    {loadingProgress}%
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {error && (
-            <div className="absolute top-4 right-4 z-50 bg-destructive text-destructive-foreground p-3 rounded-md shadow-lg max-w-sm">
-              <div className="font-semibold mb-1">Error</div>
-              <div className="text-sm opacity-90">{error}</div>
-            </div>
-          )}
-
-          {/* Wrap CsvTable in error boundary */}
-          {data ? (
-            <>
-              <div className="relative flex-1 flex flex-col overflow-hidden">
+      {hasData ? (
+        <>
+          <div className="flex min-h-0 flex-1">
+            <main className="flex min-w-0 flex-1 flex-col">
+              <EditBar />
+              <FilterBar />
+              {search && (
                 <InlineSearchBar
-                  isOpen={isSearchOpen}
-                  onClose={() => setIsSearchOpen(false)}
-                  initialMode={searchMode}
+                  mode={search.mode}
+                  openedAt={search.openedAt}
+                  onModeChange={(mode) => setSearch({ ...search, mode })}
+                  onClose={() => setSearch(null)}
                 />
-                <div className="flex-1 flex flex-col overflow-hidden">
-                  <CsvTable />
-                </div>
-                <SelectionStatistics />
-              </div>
-            </>
-          ) : (
-            <div className="flex-1 flex items-center justify-center">
-              <div className="text-center text-muted-foreground">
-                <div className="text-lg mb-2">No CSV file loaded</div>
-                <div className="text-sm">Click "Open" to load a CSV file</div>
-              </div>
-            </div>
-          )}
+              )}
+              <CsvTable />
+            </main>
+            <Sidebar
+              open={sidebar.open}
+              tab={sidebar.tab}
+              onTabChange={(tab) => setSidebar({ open: true, tab })}
+              onClose={() => setSidebar((s) => ({ ...s, open: false }))}
+            />
+          </div>
+          <StatusBar onShowChanges={() => setSidebar({ open: true, tab: "changes" })} />
+        </>
+      ) : (
+        <WelcomeScreen
+          onOpen={() => void openFile()}
+          onNew={() => requestLeave({ kind: "new" })}
+          onPaste={() => requestLeave({ kind: "paste" })}
+          onOpenRecent={(path) => requestLeave({ kind: "open", path })}
+          onLaunchSettings={() => setLaunchSettingsOpen(true)}
+        />
+      )}
+
+      {isLoading && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center gap-3 bg-background/80 text-sm">
+          <Loader2 className="h-5 w-5 animate-spin" />
+          読み込んでいます…
         </div>
-      </div>
+      )}
+      {isDropTarget && (
+        <div className="pointer-events-none fixed inset-3 z-50 flex items-center justify-center gap-3 rounded-xl border-2 border-dashed border-selection bg-selection/10 text-lg font-medium">
+          <FileDown className="h-6 w-6 text-selection" />
+          ドロップして開く
+        </div>
+      )}
+      <Toast />
 
-      <SaveDialog
-        isOpen={showSaveDialog}
-        onClose={() => setShowSaveDialog(false)}
-        onSave={handleSaveAs}
-        title={saveMode === "saveAs" ? "Save As" : "Save"}
-      />
-
-      <FileOpenDialog
-        isOpen={showFileOpenDialog}
-        onClose={() => {
-          setShowFileOpenDialog(false);
-          setPendingFilePath(null);
-        }}
-        onOpenInCurrentWindow={handleOpenInCurrentWindow}
-        onOpenInNewWindow={handleOpenInNewWindow}
-        fileName={pendingFilePath ? pendingFilePath.split("/").pop() || "" : ""}
-      />
-
-      <NewFileDialog
-        isOpen={showNewFileDialog}
-        onClose={() => setShowNewFileDialog(false)}
-        onDiscard={handleNewCsvDiscard}
-        onSave={handleNewCsvAfterSave}
-        fileName={
-          currentFilePath
-            ? currentFilePath.split("/").pop() || undefined
+      <UnsavedDialog
+        open={leaving !== null}
+        fileName={fileName}
+        action={leaving ? LEAVE_LABELS[leaving.kind] : ""}
+        onSave={() => void save(leaving)}
+        onDiscard={() => leaving && void leave(leaving)}
+        onCancel={() => setLeaving(null)}
+        onNewWindow={
+          leaving?.kind === "open"
+            ? () => {
+                void openInNewWindow(leaving.path);
+                setLeaving(null);
+              }
             : undefined
         }
       />
+      <SaveDialog
+        isOpen={saveDialogOpen}
+        onClose={() => setSaveDialogOpen(false)}
+        onSave={(options) => void saveAs(options)}
+      />
+      <LaunchSettingsDialog
+        open={launchSettingsOpen}
+        onClose={() => setLaunchSettingsOpen(false)}
+      />
+      <ShortcutHelpDialog open={helpOpen} onClose={() => setHelpOpen(false)} />
     </div>
   );
 }

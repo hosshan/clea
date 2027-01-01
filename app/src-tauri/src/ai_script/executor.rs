@@ -12,6 +12,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use chrono::Utc;
+use tauri::Emitter;
 use uuid::Uuid;
 use serde_json;
 
@@ -245,7 +246,7 @@ impl ScriptExecutor {
                             
                             // Emit Tauri event if window is available
                             if let Some(ref win) = window {
-                                let _ = win.emit("script-progress", serde_json::json!({
+                                let _ = win.emit_to(win.label(), "script-progress", serde_json::json!({
                                     "executionId": execution_id,
                                     "progress": {
                                         "executionId": execution_id,

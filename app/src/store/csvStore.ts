@@ -1,89 +1,90 @@
-import { create } from 'zustand';
-import { devtools } from 'zustand/middleware';
-import type { CsvData, CsvCell, CsvSelection, ViewportRange, FilterConfig, SortConfig, HistoryAction, SortState } from '../types/csv';
-import { applyFilter } from '../utils/filtering';
-
-/** 履歴アクションから人間可読なラベルを生成する（履歴パネル表示用） */
-export function describeHistoryAction(action: HistoryAction): string {
-  switch (action.type) {
-    case 'cell_update':     return 'セルを編集';
-    case 'range_update':    return '範囲を編集';
-    case 'delete':          return '内容を削除';
-    case 'cut':             return '切り取り';
-    case 'paste':           return '貼り付け';
-    case 'add_row':         return '行を挿入';
-    case 'delete_row':      return '行を削除';
-    case 'delete_rows':     return action.data.description ?? '複数行を削除';
-    case 'insert_rows':     return action.data.description ?? '複数行を挿入';
-    case 'duplicate_row':   return '行を複製';
-    case 'add_column':      return '列を追加';
-    case 'delete_column':   return '列を削除';
-    case 'delete_columns':  return action.data.description ?? '複数列を削除';
-    case 'insert_columns':  return action.data.description ?? '複数列を挿入';
-    case 'rename_column':   return '列名を変更';
-    case 'replace_all':     return action.data.description ?? '一括置換';
-    case 'replace_current': return '置換';
-    default:                return action.data.description ?? '操作';
-  }
-}
+import { create } from "zustand";
+import { devtools } from "zustand/middleware";
+import type {
+  CsvData,
+  CsvCell,
+  CsvMetadata,
+  CsvSelection,
+  FilterConfig,
+  HistoryAction,
+  SortState,
+  TrackedCsvData,
+  ViewState,
+} from "../types/csv";
+import { applyFilter } from "../utils/filtering";
+import { tauriAPI } from "../hooks/useTauri";
+import {
+  computeChanges,
+  inheritIds,
+  newIds,
+  revertChange,
+  trackData,
+  type ChangeRef,
+  type ChangeSet,
+} from "../lib/changes";
+import { cellAddress, columnName, fitColumnWidth } from "../lib/grid";
+import { extrapolate } from "../lib/fill";
+import { isNumeric, restoreRowOrder, sortRows } from "../lib/sort";
+import { parseTableText } from "../lib/tableText";
 
 /**
- * 表示上の行範囲を、元データ上の行番号リストへ展開する。
+ * 行番号の扱い
  *
- * テーブルの選択範囲・メニュー・キーボード操作は「画面に見えている行の位置」を
- * インデックスとして持つため、データを書き換える前に必ずこの変換を通す。
- * フィルターで隠れている行は結果に含まれない。
- *
- * @param map        表示行 → 元データ行の対応表（フィルター未適用なら null＝恒等変換）
- * @param totalRows  元データの行数（map が null のときの上限に使う）
+ * 選択・編集・メニューが持つ行番号は、すべて「画面に見えている位置」（表示行）。
+ * データを書き換える前に、必ず `getVisibleRowMap` で元データの行番号へ変換する。
  */
-function toSourceRows(
-  map: number[] | null,
-  startRow: number,
-  endRow: number,
-  totalRows: number
-): number[] {
-  const from = Math.max(0, startRow);
-  const to = Math.min(endRow, (map ? map.length : totalRows) - 1);
-  const rows: number[] = [];
-  for (let r = from; r <= to; r++) {
-    rows.push(map ? map[r] : r);
-  }
-  return rows;
+
+const MAX_HISTORY = 100;
+export const DEFAULT_COLUMN_WIDTH = 150;
+
+interface Position {
+  row: number;
+  column: number;
+}
+
+interface Bounds {
+  startRow: number;
+  startColumn: number;
+  endRow: number;
+  endColumn: number;
+}
+
+export interface Notice {
+  id: number;
+  message: string;
+  tone: "info" | "error";
+  /** 「元に戻す」ボタンを出すか */
+  undoable: boolean;
 }
 
 interface CsvState {
   // Data state
-  data: CsvData | null;
+  data: TrackedCsvData | null;
+  /** 最後に保存した（または開いた）時点のデータ。まだ保存先のない新規データでは null */
+  baseline: TrackedCsvData | null;
   currentFilePath: string | null;
   isLoading: boolean;
-  loadingProgress: number; // 0-100
-  error: string | null;
+  notice: Notice | null;
 
   // Selection state
   selectedCell: CsvCell | null;
   selectedRange: CsvSelection | null;
 
-  // Viewport state
-  viewportRange: ViewportRange;
-
-  // Column width state
+  /** 列 ID → 幅 */
   columnWidths: Record<number, number>;
-  defaultColumnWidth: number;
-
-  // Display mode
   wrapText: boolean;
 
   // Editing state
   editingCell: CsvCell | null;
-  hasUnsavedChanges: boolean;
+  /** 編集中の値。セル内の入力欄と上部の編集バーで共有する */
+  editDraft: string;
 
-  // Clipboard state
   clipboard: string[][] | null;
 
   // Filter and sort state
   filters: FilterConfig[];
-  sorts: SortConfig[];
+  /** 絞り込み中に編集・追加した行。条件から外れても、絞り込みを変えるまでは表示し続ける */
+  pinnedRows: ReadonlySet<number>;
   currentSort: SortState;
 
   // Search state
@@ -94,9 +95,7 @@ interface CsvState {
     caseSensitive: boolean;
     wholeWord: boolean;
     regex: boolean;
-    columnIndex?: number;
   };
-  scrollToCell: ((row: number, column: number) => void) | null;
 
   // History state for Undo/Redo
   history: HistoryAction[];
@@ -105,1948 +104,1274 @@ interface CsvState {
   // AI Assistant state
   aiMessages: Array<{
     id: string;
-    role: 'user' | 'assistant';
+    role: "user" | "assistant";
     content: string;
     timestamp: Date;
-    type?: 'analysis' | 'transformation' | 'error';
+    type?: "analysis" | "transformation" | "error";
     data?: any;
   }>;
   aiPendingChanges: any | null;
 
-  // Validation state
-  cellValidationErrors: Record<string, string>; // key: "row:column", value: error message
-  setCellValidationError: (row: number, column: number, error: string | null) => void;
-  getCellValidationError: (row: number, column: number) => string | null;
-
-  // Actions
-  setData: (data: CsvData, filePath?: string) => void;
-  setCurrentFilePath: (path: string | null) => void;
+  // File lifecycle
+  loadFile: (data: CsvData, filePath: string) => Promise<void>;
+  loadPasted: (data: CsvData) => void;
+  createNewCsv: () => void;
+  markSaved: (savedData: TrackedCsvData, filePath: string, metadata?: Partial<CsvMetadata>) => void;
   setLoading: (loading: boolean) => void;
-  setLoadingProgress: (progress: number) => void;
-  setError: (error: string | null) => void;
+  notify: (message: string, options?: { tone?: Notice["tone"]; undoable?: boolean }) => void;
+  dismissNotice: () => void;
 
-  selectCell: (cell: CsvCell | null) => void;
+  // Selection
+  selectCell: (cell: Position | null) => void;
   selectRange: (range: CsvSelection | null) => void;
   selectRow: (rowIndex: number, opts?: { extend?: boolean }) => void;
   selectColumn: (columnIndex: number, opts?: { extend?: boolean }) => void;
   selectAll: () => void;
-  extendSelection: (cell: CsvCell) => void;
+  extendSelection: (cell: Position) => void;
 
-  setViewportRange: (range: ViewportRange) => void;
-  saveViewState: () => Promise<void>;
+  // Editing
+  startEditing: (cell: Position, draft?: string) => void;
+  setEditDraft: (draft: string) => void;
+  cancelEditing: () => void;
+  /** 編集中の値を確定する */
+  commitEditing: () => void;
+  updateCell: (cell: Position, value: string) => void;
 
-  startEditing: (cell: CsvCell) => void;
-  stopEditing: () => void;
-  updateCell: (cell: CsvCell, value: string) => void;
-
-  addFilter: () => void;
+  // Filters
+  addFilter: (filter?: Partial<FilterConfig>) => void;
   updateFilter: (id: string, updates: Partial<FilterConfig>) => void;
   removeFilter: (id: string) => void;
   clearFilters: () => void;
-  getFilteredData: () => CsvData | null;
-  /**
-   * 表示行 → 元データ行の対応表（表示順）。
-   * フィルター未適用のときは null を返す（＝恒等変換。巨大な配列を作らないため）。
-   */
+  getFilteredData: () => TrackedCsvData | null;
+  /** 表示行 → 元データ行の対応表。絞り込みがなければ null（＝そのまま） */
   getVisibleRowMap: () => number[] | null;
-  /** 表示上の行番号を元データの行番号へ変換する（非表示・範囲外なら -1） */
-  toSourceRowIndex: (displayRow: number) => number;
 
-  addSort: (sort: SortConfig) => void;
-  removeSort: (index: number) => void;
-  clearSorts: () => void;
-
-  // New sort functionality
+  // Sorting and reordering
   applySorting: (sortState: SortState) => void;
   clearSorting: () => void;
+  /** 連続する行を、表示上の `before` の位置の直前へ移動する */
+  moveRows: (start: number, end: number, before: number) => void;
+  moveColumns: (start: number, end: number, before: number) => void;
 
-  // Row and column reordering
-  moveRow: (fromIndex: number, toIndex: number) => void;
-  moveColumn: (fromIndex: number, toIndex: number) => void;
-
-  // Clipboard actions
+  // Clipboard
   copySelection: () => Promise<void>;
   cutSelection: () => void;
-  paste: (targetCell?: CsvCell) => void;
+  paste: () => Promise<void>;
   deleteSelection: () => void;
 
-  // Autofill (フィル)
+  // Autofill
   fillDown: () => void;
-  fillFromHandle: (
-    origin: { r1: number; c1: number; r2: number; c2: number },
-    target: { startRow: number; startColumn: number; endRow: number; endColumn: number }
-  ) => void;
+  fillFromHandle: (origin: Bounds, target: Bounds) => void;
 
-  // History actions
+  // History
   undo: () => void;
   redo: () => void;
-  addToHistory: (action: HistoryAction) => void;
   canUndo: () => boolean;
   canRedo: () => boolean;
   jumpToHistory: (targetIndex: number) => void;
 
-  // Row operations with history
-  addRow: (position: 'above' | 'below', rowIndex?: number) => void;
-  insertRows: (position: 'above' | 'below', rowIndex: number, count: number) => void;
-  deleteRow: (rowIndex: number) => void;
+  // Rows and columns
+  insertRows: (position: "above" | "below", rowIndex: number, count: number) => void;
+  appendRow: () => void;
   deleteRows: (rowIndices: number[]) => void;
-  deleteSelectedRows: () => void;
-  duplicateRow: (rowIndex: number) => void;
-
-  // Column operations with history
-  addColumn: (position: 'before' | 'after', columnIndex: number) => void;
-  insertColumns: (position: 'before' | 'after', columnIndex: number, count: number) => void;
-  deleteColumn: (columnIndex: number) => void;
+  /** 絞り込みに関係なく、データ全体での行の位置（0始まり）を指定して削除する */
+  deleteSourceRows: (rowIndices: number[], label: string) => void;
+  duplicateRows: (rowIndices: number[]) => void;
+  insertColumns: (position: "before" | "after", columnIndex: number, count: number) => void;
   deleteColumns: (columnIndices: number[]) => void;
-  deleteSelectedColumns: () => void;
   renameColumn: (columnIndex: number, newName: string) => void;
 
-  // Batch operations with history
-  replaceAll: (newData: CsvData, description?: string) => void;
+  /** 変更を1つだけ保存時の状態に戻す */
+  revert: (ref: ChangeRef) => void;
+  /** すべての変更を破棄して保存時の状態に戻す（元に戻す操作の対象になる） */
+  revertAll: () => void;
 
-  // Column width operations
+  // Batch operations
+  replaceAll: (newData: CsvData, label?: string) => void;
+
+  // Display
   setColumnWidth: (columnIndex: number, width: number) => void;
   getColumnWidth: (columnIndex: number) => number;
-  resetColumnWidths: () => void;
-
-  // Display mode actions
-  setWrapText: (wrap: boolean) => void;
+  autoFitColumn: (columnIndex: number) => void;
+  saveViewState: () => Promise<void>;
   toggleWrapText: () => void;
 
-  // Search operations
-  setSearchQuery: (query: string, options?: Partial<CsvState['searchOptions']>) => void;
+  // Search
+  setSearchQuery: (query: string, options?: Partial<CsvState["searchOptions"]>) => void;
   performSearch: () => void;
   clearSearch: () => void;
   nextSearchResult: () => void;
   previousSearchResult: () => void;
   replaceCurrentResult: (replaceText: string) => void;
   replaceAllResults: (replaceText: string) => void;
-  setScrollToCell: (callback: ((row: number, column: number) => void) | null) => void;
 
-  // AI Assistant actions
-  addAiMessage: (message: CsvState['aiMessages'][0]) => void;
+  // AI Assistant
+  addAiMessage: (message: CsvState["aiMessages"][0]) => void;
   setAiPendingChanges: (changes: any | null) => void;
-  clearAiMessages: () => void;
+}
 
-  markSaved: () => void;
-  reset: () => void;
-  createNewCsv: () => void;
+/** ファイルを切り替えるときに引き継いではいけない状態 */
+const freshDocument = {
+  notice: null,
+  selectedCell: null,
+  selectedRange: null,
+  editingCell: null,
+  editDraft: "",
+  columnWidths: {},
+  filters: [],
+  pinnedRows: new Set<number>(),
+  currentSort: { columns: [] },
+  searchResults: [],
+  currentSearchIndex: -1,
+  searchQuery: "",
+  history: [],
+  historyIndex: -1,
+} satisfies Partial<CsvState>;
+
+function range(start: number, end: number): number[] {
+  return Array.from({ length: Math.max(0, end - start + 1) }, (_, i) => start + i);
+}
+
+/** 行数が多いと Math.min(...list) は引数の上限を超えるため、畳み込みで求める */
+function smallest(list: Iterable<number>): number {
+  let result = Infinity;
+  for (const value of list) if (value < result) result = value;
+  return result;
+}
+
+function largest(list: Iterable<number>): number {
+  let result = -Infinity;
+  for (const value of list) if (value > result) result = value;
+  return result;
+}
+
+function preview(value: string): string {
+  const line = value.replace(/\s+/g, " ").trim();
+  if (!line) return "空欄";
+  return `「${line.length > 16 ? `${line.slice(0, 16)}…` : line}」`;
+}
+
+/** 元データの行を位置で差し替えた新しいデータを作る（変えない行の参照は保つ） */
+function withRows(data: TrackedCsvData, updates: Map<number, string[]>): TrackedCsvData {
+  const rows = [...data.rows];
+  updates.forEach((row, index) => {
+    rows[index] = row;
+  });
+  return { ...data, rows };
+}
+
+function defaultColumnNames(data: TrackedCsvData, count: number): string[] {
+  const used = new Set(data.headers);
+  const names: string[] = [];
+  for (let n = data.headers.length + 1; names.length < count; n++) {
+    const name = `新しい列 ${n}`;
+    if (!used.has(name)) names.push(name);
+  }
+  return names;
+}
+
+function autoFitAll(data: TrackedCsvData): Record<number, number> {
+  const widths: Record<number, number> = {};
+  data.columnIds.forEach((id, i) => {
+    widths[id] = fitColumnWidth(data, i);
+  });
+  return widths;
+}
+
+let visibleRowCache: {
+  data: TrackedCsvData;
+  filters: FilterConfig[];
+  pinned: ReadonlySet<number>;
+  map: number[] | null;
+  view: TrackedCsvData;
+} | null = null;
+
+/** 絞り込みの結果は描画のたびに参照されるため、入力が変わるまで使い回す */
+function visibleRows(state: CsvState) {
+  const { data, filters, pinnedRows: pinned } = state;
+  if (!data) return null;
+  const cache = visibleRowCache;
+  if (cache?.data === data && cache.filters === filters && cache.pinned === pinned) return cache;
+
+  const active = filters.filter((f) => f.isActive);
+  let map: number[] | null = null;
+  let view = data;
+  if (active.length > 0) {
+    map = [];
+    for (let i = 0; i < data.rows.length; i++) {
+      const visible =
+        pinned.has(data.rowIds[i]) ||
+        active.every((filter) => applyFilter(data.rows[i][filter.column] || "", filter));
+      if (visible) map.push(i);
+    }
+    view = {
+      ...data,
+      rows: map.map((i) => data.rows[i]),
+      rowIds: map.map((i) => data.rowIds[i]),
+    };
+  }
+  visibleRowCache = { data, filters, pinned, map, view };
+  return visibleRowCache;
+}
+
+let changesCache: {
+  data: TrackedCsvData | null;
+  baseline: TrackedCsvData | null;
+  changes: ChangeSet;
+} | null = null;
+
+/** 保存時からの変更点。複数の画面部品から参照されるので結果を使い回す */
+export function selectChanges(state: Pick<CsvState, "data" | "baseline">): ChangeSet {
+  if (changesCache?.data !== state.data || changesCache?.baseline !== state.baseline) {
+    changesCache = {
+      data: state.data,
+      baseline: state.baseline,
+      changes: computeChanges(state.baseline, state.data),
+    };
+  }
+  return changesCache!.changes;
+}
+
+/** 保存しないと失われる内容があるか */
+export function selectIsDirty(
+  state: Pick<CsvState, "data" | "baseline" | "historyIndex" | "currentFilePath">
+): boolean {
+  if (!state.data) return false;
+  if (state.baseline) return selectChanges(state).total > 0;
+  // 保存先のないデータは、何か入力されていれば未保存とみなす
+  return state.data.rows.some((row) => row.some((value) => value !== ""));
+}
+
+/** 値の入力先になるセル。範囲選択中は、選択を始めたセルを指す */
+export function selectActiveCell(
+  state: Pick<CsvState, "selectedCell" | "selectedRange">
+): Position | null {
+  if (state.selectedCell) return state.selectedCell;
+  const range = state.selectedRange;
+  if (!range) return null;
+  return {
+    row: range.anchorRow ?? range.startRow,
+    column: range.anchorColumn ?? range.startColumn,
+  };
+}
+
+export function selectBounds(
+  state: Pick<CsvState, "selectedCell" | "selectedRange">
+): Bounds | null {
+  if (state.selectedCell) {
+    const { row, column } = state.selectedCell;
+    return { startRow: row, endRow: row, startColumn: column, endColumn: column };
+  }
+  return state.selectedRange;
 }
 
 export const useCsvStore = create<CsvState>()(
   devtools(
-    (set, get) => ({
-      // Initial state
-      data: null,
-      currentFilePath: null,
-      isLoading: false,
-      loadingProgress: 0,
-      error: null,
+    (set, get) => {
+      let noticeId = 0;
 
-      selectedCell: null,
-      selectedRange: null,
+      /** 列の追加・削除・移動に合わせて、列番号で覚えている条件を付け替える */
+      const followColumns = (next: TrackedCsvData): Partial<CsvState> => {
+        const { data, filters, currentSort } = get();
+        if (!data || data.columnIds === next.columnIds) return {};
+        const move = (column: number) => next.columnIds.indexOf(data.columnIds[column]);
+        const remapped = filters
+          .map((filter) => ({ ...filter, column: move(filter.column) }))
+          .filter((filter) => filter.column >= 0);
+        const columns = currentSort.columns
+          .map((sort) => ({ ...sort, column_index: move(sort.column_index) }))
+          .filter((sort) => sort.column_index >= 0);
+        return { filters: remapped, currentSort: { columns } };
+      };
 
-      viewportRange: {
-        startRow: 0,
-        endRow: 50,
-        startColumn: 0,
-        endColumn: 10
-      },
+      const withCounts = (data: TrackedCsvData): TrackedCsvData => ({
+        ...data,
+        metadata: {
+          ...data.metadata,
+          rowCount: data.rows.length,
+          columnCount: data.headers.length,
+        },
+      });
 
-      columnWidths: {},
-      defaultColumnWidth: 150,
+      /** すべての編集はここを通す。データの更新・履歴・通知をまとめて行う */
+      const commit = (
+        after: TrackedCsvData,
+        label: string,
+        options: {
+          target?: HistoryAction["target"];
+          /** 絞り込み中でも表示し続ける行 */
+          pin?: number[];
+          /** 画面の一部しか変わらず見れば分かる操作では通知しない */
+          quiet?: boolean;
+          state?: Partial<CsvState>;
+        } = {}
+      ) => {
+        const state = get();
+        const before = state.data;
+        if (!before) return;
+        const next = withCounts(after);
+        const history = [
+          ...state.history.slice(0, state.historyIndex + 1),
+          { label, before, after: next, target: options.target, timestamp: Date.now() },
+        ].slice(-MAX_HISTORY);
 
-      wrapText: false,
+        const pinnedRows =
+          options.pin?.length && state.filters.length > 0
+            ? new Set([...state.pinnedRows, ...options.pin])
+            : state.pinnedRows;
 
-      editingCell: null,
-      hasUnsavedChanges: false,
-
-      clipboard: null,
-
-      filters: [],
-      sorts: [],
-      currentSort: { columns: [] },
-
-      searchResults: [],
-      currentSearchIndex: -1,
-      searchQuery: '',
-      searchOptions: {
-        caseSensitive: false,
-        wholeWord: false,
-        regex: false,
-      },
-      scrollToCell: null,
-
-      history: [],
-      historyIndex: -1,
-
-      aiMessages: [],
-      aiPendingChanges: null,
-
-      cellValidationErrors: {},
-
-      // Actions
-      setData: async (data, filePath) => {
-        const newFilePath = filePath || get().currentFilePath;
         set({
+          ...followColumns(next),
+          data: next,
+          pinnedRows,
+          history,
+          historyIndex: history.length - 1,
+          editingCell: null,
+          notice: null,
+          ...options.state,
+        });
+        if (!options.quiet) get().notify(`${label}しました`, { undoable: true });
+      };
+
+      const targetOf = (data: TrackedCsvData, sourceRow: number, column: number) => ({
+        rowId: data.rowIds[sourceRow],
+        columnId: data.columnIds[column],
+      });
+
+      /** 履歴の移動。変わった場所が見えるように選択も移す */
+      const travel = (
+        data: TrackedCsvData,
+        historyIndex: number,
+        target?: HistoryAction["target"]
+      ) => {
+        const pinnedRows = target ? new Set([...get().pinnedRows, target.rowId]) : get().pinnedRows;
+        set({
+          ...followColumns(data),
           data,
-          error: null,
-          currentFilePath: newFilePath,
-          // 新しいデータ読み込み時は前ファイルの履歴・選択を引き継がない
-          // （履歴パネルに前ファイルの操作が残らないようにする）
-          history: [],
-          historyIndex: -1,
-          selectedCell: null,
-          selectedRange: null,
+          pinnedRows: get().filters.length > 0 ? pinnedRows : get().pinnedRows,
+          historyIndex,
           editingCell: null,
+          notice: null,
         });
+        const view = get().getFilteredData() ?? data;
+        const row = target ? view.rowIds.indexOf(target.rowId) : -1;
+        const column = target ? view.columnIds.indexOf(target.columnId) : -1;
+        if (row >= 0 && column >= 0) get().selectCell({ row, column });
+        else clampSelection();
+      };
 
-        // Load sort state and view state from metadata if file path is available
-        if (newFilePath) {
-          try {
-            const { tauriAPI } = await import('../hooks/useTauri');
-            const savedSortState = await tauriAPI.loadSortState(newFilePath);
-            if (savedSortState && savedSortState.columns.length > 0) {
-              set({ currentSort: savedSortState });
-            }
-
-            const savedViewState = await tauriAPI.loadViewState(newFilePath);
-            if (savedViewState) {
-              set({
-                columnWidths: savedViewState.columnWidths || {},
-                viewportRange: savedViewState.viewportRange || get().viewportRange,
-                defaultColumnWidth: savedViewState.defaultColumnWidth || get().defaultColumnWidth,
-              });
-            }
-          } catch (error) {
-            console.warn('Failed to load state from metadata:', error);
-          }
-        }
-      },
-      setCurrentFilePath: (currentFilePath) => set({ currentFilePath }),
-      setLoading: (isLoading) => set({ isLoading, loadingProgress: isLoading ? 0 : 100 }),
-      setLoadingProgress: (loadingProgress) => set({ loadingProgress }),
-      setError: (error) => set({ error, isLoading: false }),
-
-      selectCell: (selectedCell) => set({ selectedCell, selectedRange: null }),
-      selectRange: (selectedRange) => set({ selectedRange, selectedCell: null }),
-
-      selectRow: (rowIndex, opts) => {
-        const state = get();
-        if (!state.data) return;
-
-        // Shift+クリック: 直近の行選択のアンカーから連続範囲を選択
-        const prev = state.selectedRange;
-        const anchor =
-          opts?.extend && prev?.type === 'row'
-            ? prev.anchorRow ?? prev.startRow
-            : rowIndex;
-
-        const selection: CsvSelection = {
-          startRow: Math.min(anchor, rowIndex),
-          startColumn: 0,
-          endRow: Math.max(anchor, rowIndex),
-          endColumn: state.data.headers.length - 1,
-          type: 'row',
-          anchorRow: anchor,
-          anchorColumn: 0,
-          focusRow: rowIndex,
-          focusColumn: 0
-        };
-
-        set({ selectedRange: selection, selectedCell: null });
-      },
-
-      selectColumn: (columnIndex, opts) => {
-        const state = get();
-        if (!state.data) return;
-
-        // Shift+クリック: 直近の列選択のアンカーから連続範囲を選択
-        const prev = state.selectedRange;
-        const anchor =
-          opts?.extend && prev?.type === 'column'
-            ? prev.anchorColumn ?? prev.startColumn
-            : columnIndex;
-
-        // フィルター適用中は表示されている行数を基準にする
-        const lastRow = ((get().getFilteredData() ?? state.data).rows.length) - 1;
-
-        const selection: CsvSelection = {
-          startRow: 0,
-          startColumn: Math.min(anchor, columnIndex),
-          endRow: lastRow,
-          endColumn: Math.max(anchor, columnIndex),
-          type: 'column',
-          anchorRow: 0,
-          anchorColumn: anchor,
-          focusRow: lastRow,
-          focusColumn: columnIndex
-        };
-        set({ selectedRange: selection, selectedCell: null });
-      },
-
-      selectAll: () => {
-        const state = get();
-        if (!state.data) return;
-
-        // フィルター適用中は表示されている行数を基準にする
-        const lastRow = ((get().getFilteredData() ?? state.data).rows.length) - 1;
-
-        const selection: CsvSelection = {
-          startRow: 0,
-          startColumn: 0,
-          endRow: lastRow,
-          endColumn: state.data.headers.length - 1,
-          type: 'range',
-          anchorRow: 0,
-          anchorColumn: 0,
-          focusRow: lastRow,
-          focusColumn: state.data.headers.length - 1
-        };
-
-        set({ selectedRange: selection, selectedCell: null });
-      },
-
-      extendSelection: (cell) => {
-        const state = get();
-
-        // If there's a selected cell, create a range from that cell to the new cell
-        if (state.selectedCell) {
-          const newSelection: CsvSelection = {
-            startRow: Math.min(state.selectedCell.row, cell.row),
-            startColumn: Math.min(state.selectedCell.column, cell.column),
-            endRow: Math.max(state.selectedCell.row, cell.row),
-            endColumn: Math.max(state.selectedCell.column, cell.column),
-            type: 'range',
-            anchorRow: state.selectedCell.row,
-            anchorColumn: state.selectedCell.column,
-            focusRow: cell.row,
-            focusColumn: cell.column
-          };
-          set({ selectedRange: newSelection, selectedCell: null });
-        }
-        // If there's already a selection, extend it from the anchor point
-        else if (state.selectedRange) {
-          const anchorRow = state.selectedRange.anchorRow ?? state.selectedRange.startRow;
-          const anchorColumn = state.selectedRange.anchorColumn ?? state.selectedRange.startColumn;
-
-          const newSelection: CsvSelection = {
-            startRow: Math.min(anchorRow, cell.row),
-            startColumn: Math.min(anchorColumn, cell.column),
-            endRow: Math.max(anchorRow, cell.row),
-            endColumn: Math.max(anchorColumn, cell.column),
-            type: 'range',
-            anchorRow,
-            anchorColumn,
-            focusRow: cell.row,
-            focusColumn: cell.column
-          };
-          set({ selectedRange: newSelection, selectedCell: null });
-        }
-        // Otherwise, just select the cell
-        else {
-          set({ selectedCell: cell, selectedRange: null });
-        }
-      },
-
-      setViewportRange: (viewportRange) => set({ viewportRange }),
-      
-      saveViewState: async () => {
-        const state = get();
-        if (state.currentFilePath) {
-          try {
-            const { tauriAPI } = await import('../hooks/useTauri');
-            await tauriAPI.saveViewState(state.currentFilePath, {
-              columnWidths: state.columnWidths,
-              viewportRange: state.viewportRange,
-              defaultColumnWidth: state.defaultColumnWidth,
-            });
-          } catch (error) {
-            console.warn('Failed to save view state:', error);
-          }
-        }
-      },
-
-      startEditing: (editingCell) => set({ editingCell }),
-      stopEditing: () => set({ editingCell: null }),
-
-      updateCell: (cell, value) => {
-        const state = get();
-        if (!state.data) return;
-
-        // cell.row は表示上の行番号なので、元データの行番号へ変換する
-        const sourceRow = get().toSourceRowIndex(cell.row);
-        if (sourceRow < 0) return;
-
-        // Store before state for history - deep copy rows
-        const beforeData = {
-          ...state.data,
-          rows: state.data.rows.map(row => [...row])
-        };
-
-        const newRows = [...state.data.rows];
-        if (newRows[sourceRow]) {
-          newRows[sourceRow] = [...newRows[sourceRow]];
-          newRows[sourceRow][cell.column] = value;
-        }
-
-        const afterData = {
-          ...state.data,
-          rows: newRows
-        };
-
-        // Add to history
-        const historyAction: HistoryAction = {
-          type: 'cell_update',
-          data: {
-            beforeData,
-            afterData,
-            selection: cell
-          },
-          timestamp: Date.now()
-        };
-
-        // Keep the cell selected after updating so navigation continues to work
-        const updatedCell = { ...cell, value };
-
-        set({
-          data: afterData,
-          hasUnsavedChanges: true,
-          editingCell: null,
-          selectedCell: updatedCell
+      /** 行や列が減ったあと、選択が表の外を指さないようにする */
+      const clampSelection = () => {
+        const view = get().getFilteredData();
+        const bounds = selectBounds(get());
+        if (!view || !bounds) return;
+        if (bounds.endRow < view.rows.length && bounds.endColumn < view.headers.length) return;
+        if (view.rows.length === 0 || view.headers.length === 0) return get().selectCell(null);
+        get().selectCell({
+          row: Math.min(bounds.startRow, view.rows.length - 1),
+          column: Math.min(bounds.startColumn, view.headers.length - 1),
         });
+      };
 
-        // Add to history after state update
-        get().addToHistory(historyAction);
-      },
-
-      addFilter: () => {
-        const state = get();
-        const newFilter: FilterConfig = {
-          id: `filter_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-          column: 0,
-          operator: 'contains',
-          value: '',
-          dataType: 'text',
-          isActive: true,
-        };
-        set({ filters: [...state.filters, newFilter] });
-      },
-
-      updateFilter: (id: string, updates: Partial<FilterConfig>) => {
-        const state = get();
-        const newFilters = state.filters.map(filter =>
-          filter.id === id ? { ...filter, ...updates } : filter
-        );
-        set({ filters: newFilters });
-      },
-
-      removeFilter: (id: string) => {
-        const state = get();
-        const newFilters = state.filters.filter(filter => filter.id !== id);
-        set({ filters: newFilters });
-      },
-
-      clearFilters: () => set({ filters: [] }),
-
-      getVisibleRowMap: () => {
-        const state = get();
-        if (!state.data || state.filters.length === 0) return null;
-
-        const activeFilters = state.filters.filter(f => f.isActive);
-        if (activeFilters.length === 0) return null;
-
-        const map: number[] = [];
-        state.data.rows.forEach((row, index) => {
-          const visible = activeFilters.every(filter =>
-            applyFilter(row[filter.column] || '', filter)
-          );
-          if (visible) map.push(index);
-        });
-        return map;
-      },
-
-      toSourceRowIndex: (displayRow) => {
+      /** 表示行を元データの行番号へ変換する。表の外は除く */
+      const toSource = (displayRows: number[]): number[] => {
+        const total = get().data?.rows.length ?? 0;
         const map = get().getVisibleRowMap();
-        if (!map) return displayRow;
-        return displayRow >= 0 && displayRow < map.length ? map[displayRow] : -1;
-      },
-
-      getFilteredData: () => {
-        const state = get();
-        if (!state.data) return null;
-
-        const map = get().getVisibleRowMap();
-        if (!map) return state.data;
-
-        const filteredRows = map.map(index => state.data!.rows[index]);
-
-        return {
-          ...state.data,
-          rows: filteredRows,
-          metadata: {
-            ...state.data.metadata,
-            rowCount: filteredRows.length,
-          }
-        };
-      },
-
-      addSort: (sort) => {
-        const state = get();
-        const newSorts = state.sorts.filter(s => s.column !== sort.column);
-        set({ sorts: [sort, ...newSorts] });
-      },
-
-      removeSort: (index) => {
-        const state = get();
-        const newSorts = state.sorts.filter((_, i) => i !== index);
-        set({ sorts: newSorts });
-      },
-
-      clearSorts: () => set({ sorts: [] }),
-
-      // New sort functionality with history support
-      applySorting: async (sortState: SortState) => {
-        const state = get();
-        if (!state.data || !state.currentFilePath) return;
-
-        try {
-          // Import tauriAPI here to avoid circular dependencies
-          const { tauriAPI } = await import('../hooks/useTauri');
-
-          const beforeData = {
-            ...state.data,
-            rows: state.data.rows.map(row => [...row])
-          };
-
-          const sortedData = await tauriAPI.sortCsvData(state.data, sortState);
-
-          const historyAction: HistoryAction = {
-            type: 'replace_all',
-            data: {
-              beforeData,
-              afterData: sortedData,
-              description: `Sort by ${sortState.columns.length} column${sortState.columns.length > 1 ? 's' : ''}`
-            },
-            timestamp: Date.now()
-          };
-
-          set({
-            data: sortedData,
-            currentSort: sortState,
-            hasUnsavedChanges: true
-          });
-
-          get().addToHistory(historyAction);
-
-          // Save sort state to metadata
-          try {
-            await tauriAPI.saveSortState(state.currentFilePath, sortState);
-          } catch (error) {
-            console.warn('Failed to save sort state to metadata:', error);
-          }
-        } catch (error) {
-          console.error('Failed to apply sorting:', error);
-          set({ error: 'Failed to apply sorting' });
-        }
-      },
-
-      clearSorting: async () => {
-        const state = get();
-        const emptySortState = { columns: [] };
-
-        set({ currentSort: emptySortState });
-
-        // Save empty sort state to metadata
-        if (state.currentFilePath) {
-          try {
-            const { tauriAPI } = await import('../hooks/useTauri');
-            await tauriAPI.saveSortState(state.currentFilePath, emptySortState);
-          } catch (error) {
-            console.warn('Failed to save empty sort state to metadata:', error);
-          }
-        }
-      },
-
-      // Row and column reordering with history support
-      moveRow: async (fromIndex: number, toIndex: number) => {
-        const state = get();
-        if (!state.data) return;
-
-        // ドラッグ位置は表示上の行位置なので、元データの行番号へ変換する
-        const sourceFrom = get().toSourceRowIndex(fromIndex);
-        const sourceTo = get().toSourceRowIndex(toIndex);
-        if (sourceFrom < 0 || sourceTo < 0 || sourceFrom === sourceTo) return;
-
-        try {
-          const { tauriAPI } = await import('../hooks/useTauri');
-
-          const beforeData = {
-            ...state.data,
-            rows: state.data.rows.map(row => [...row])
-          };
-
-          const newData = await tauriAPI.moveRow(state.data, sourceFrom, sourceTo);
-
-          const historyAction: HistoryAction = {
-            type: 'replace_all',
-            data: {
-              beforeData,
-              afterData: newData,
-              description: `Move row from position ${fromIndex + 1} to ${toIndex + 1}`
-            },
-            timestamp: Date.now()
-          };
-
-          set({
-            data: newData,
-            hasUnsavedChanges: true
-          });
-
-          get().addToHistory(historyAction);
-        } catch (error) {
-          console.error('Failed to move row:', error);
-          set({ error: 'Failed to move row' });
-        }
-      },
-
-      moveColumn: async (fromIndex: number, toIndex: number) => {
-        const state = get();
-        if (!state.data) return;
-
-        try {
-          const { tauriAPI } = await import('../hooks/useTauri');
-
-          const beforeData = {
-            ...state.data,
-            rows: state.data.rows.map(row => [...row])
-          };
-
-          const newData = await tauriAPI.moveColumn(state.data, fromIndex, toIndex);
-
-          const historyAction: HistoryAction = {
-            type: 'replace_all',
-            data: {
-              beforeData,
-              afterData: newData,
-              description: `Move column from position ${fromIndex + 1} to ${toIndex + 1}`
-            },
-            timestamp: Date.now()
-          };
-
-          set({
-            data: newData,
-            hasUnsavedChanges: true
-          });
-
-          get().addToHistory(historyAction);
-        } catch (error) {
-          console.error('Failed to move column:', error);
-          set({ error: 'Failed to move column' });
-        }
-      },
-
-      // Clipboard operations
-      copySelection: async () => {
-        const state = get();
-        if (!state.data) return;
-
-        // 選択範囲の行インデックスは「表示上の位置」を指すため、
-        // フィルター適用中は生データではなく絞り込み後の行を参照する
-        const viewRows = (get().getFilteredData() ?? state.data).rows;
-
-        let cellsToClip: string[][] = [];
-
-        if (state.selectedCell) {
-          // Copy single cell
-          const { row, column, value } = state.selectedCell;
-          cellsToClip = [[viewRows[row]?.[column] ?? value]];
-        } else if (state.selectedRange) {
-          // Copy range selection（表示行数を超える範囲は切り詰める）
-          const endRow = Math.min(state.selectedRange.endRow, viewRows.length - 1);
-          for (let row = state.selectedRange.startRow; row <= endRow; row++) {
-            const rowData: string[] = [];
-            for (let col = state.selectedRange.startColumn; col <= state.selectedRange.endColumn; col++) {
-              rowData.push(viewRows[row]?.[col] || '');
-            }
-            cellsToClip.push(rowData);
-          }
-        }
-
-        if (cellsToClip.length > 0) {
-          // Store in internal clipboard for app-internal paste operations
-          set({ clipboard: cellsToClip });
-
-          // Also copy to system clipboard in TSV format for spreadsheet applications
-          try {
-            const { tauriAPI } = await import('../hooks/useTauri');
-            await tauriAPI.copySelectionToClipboard(cellsToClip);
-          } catch (error) {
-            console.error('Failed to copy to system clipboard:', error);
-            // Don't throw - internal clipboard still works for app-internal paste
-          }
-        }
-      },
-
-      cutSelection: () => {
-        const state = get();
-        // First copy the selection (async, but we don't wait for it)
-        state.copySelection().catch((error) => {
-          console.error('Failed to copy selection for cut:', error);
-        });
-        // Then delete it
-        state.deleteSelection();
-      },
-
-      paste: (targetCell) => {
-        const state = get();
-        if (!state.data || !state.clipboard) return;
-
-        // Store before state for history - deep copy rows
-        const beforeData = {
-          ...state.data,
-          rows: state.data.rows.map(row => [...row])
-        };
-
-        // 貼り付け先: 明示指定 → 選択セル → 範囲選択の左上
-        const target =
-          targetCell ||
-          state.selectedCell ||
-          (state.selectedRange
-            ? {
-                row: state.selectedRange.startRow,
-                column: state.selectedRange.startColumn,
-                value: '',
-              }
-            : null);
-
-        if (!target) return;
-
-        const startRow = target.row;
-        const startCol = target.column;
-
-        // 貼り付けに必要な列数を算出し、不足していれば列を自動拡張（Excel挙動）
-        let maxColNeeded = state.data.headers.length;
-        for (const clipRow of state.clipboard) {
-          maxColNeeded = Math.max(maxColNeeded, startCol + clipRow.length);
-        }
-        const newHeaders = [...state.data.headers];
-        while (newHeaders.length < maxColNeeded) {
-          newHeaders.push(`Column ${newHeaders.length + 1}`);
-        }
-        const colCount = newHeaders.length;
-
-        // 既存行を新しい列数に合わせて拡張しつつディープコピー
-        const newRows = state.data.rows.map(row => {
-          const r = [...row];
-          while (r.length < colCount) r.push('');
-          return r;
-        });
-
-        // 貼り付け先は表示上の行位置なので、元データの行番号へ変換する。
-        // 表示されている行を下に辿り、末尾を超えた分は新しい行として追加する。
-        const rowMap = get().getVisibleRowMap();
-        const visibleCount = rowMap ? rowMap.length : state.data.rows.length;
-
-        // Paste clipboard data starting from target cell
-        for (let clipRow = 0; clipRow < state.clipboard.length; clipRow++) {
-          const displayRowIndex = startRow + clipRow;
-          let targetRowIndex: number;
-
-          if (displayRowIndex < visibleCount) {
-            targetRowIndex = rowMap ? rowMap[displayRowIndex] : displayRowIndex;
-          } else {
-            // 表示行の末尾を超える貼り付けは末尾に行を追加していく
-            targetRowIndex = newRows.length;
-          }
-
-          // Extend rows if necessary
-          while (targetRowIndex >= newRows.length) {
-            newRows.push(new Array(colCount).fill(''));
-          }
-          while (newRows[targetRowIndex].length < colCount) {
-            newRows[targetRowIndex].push('');
-          }
-
-          for (let clipCol = 0; clipCol < state.clipboard[clipRow].length; clipCol++) {
-            const targetColIndex = startCol + clipCol;
-            if (targetColIndex < colCount) {
-              newRows[targetRowIndex][targetColIndex] = state.clipboard[clipRow][clipCol];
-            }
-          }
-        }
-
-        const afterData = { ...state.data, headers: newHeaders, rows: newRows };
-
-        // Add to history
-        const historyAction: HistoryAction = {
-          type: 'paste',
-          data: {
-            beforeData,
-            afterData,
-            selection: target
-          },
-          timestamp: Date.now()
-        };
-
-        set({
-          data: afterData,
-          hasUnsavedChanges: true
-        });
-
-        // Add to history after state update
-        get().addToHistory(historyAction);
-      },
-
-      deleteSelection: () => {
-        const state = get();
-        if (!state.data) return;
-
-        // Store before state for history - deep copy rows
-        const beforeData = {
-          ...state.data,
-          rows: state.data.rows.map(row => [...row])
-        };
-
-        const newRows = [...state.data.rows];
-        const selection = state.selectedCell || state.selectedRange || undefined;
-
-        // 選択範囲は表示上の行位置なので、元データの行番号へ変換する
-        // （フィルターで隠れている行は削除対象に含めない）
-        const rowMap = get().getVisibleRowMap();
-
-        if (state.selectedCell) {
-          // Delete single cell
-          const sourceRow = rowMap
-            ? rowMap[state.selectedCell.row] ?? -1
-            : state.selectedCell.row;
-          if (sourceRow >= 0 && newRows[sourceRow]) {
-            newRows[sourceRow] = [...newRows[sourceRow]];
-            newRows[sourceRow][state.selectedCell.column] = '';
-          }
-        } else if (state.selectedRange) {
-          // Delete range selection
-          const sourceRows = toSourceRows(
-            rowMap,
-            state.selectedRange.startRow,
-            state.selectedRange.endRow,
-            state.data.rows.length
-          );
-          for (const row of sourceRows) {
-            if (newRows[row]) {
-              newRows[row] = [...newRows[row]];
-              for (let col = state.selectedRange.startColumn; col <= state.selectedRange.endColumn; col++) {
-                newRows[row][col] = '';
-              }
-            }
-          }
-        }
-
-        const afterData = { ...state.data, rows: newRows };
-
-        // Add to history
-        const historyAction: HistoryAction = {
-          type: 'delete',
-          data: {
-            beforeData,
-            afterData,
-            selection
-          },
-          timestamp: Date.now()
-        };
-
-        set({
-          data: afterData,
-          hasUnsavedChanges: true
-        });
-
-        // Add to history after state update
-        get().addToHistory(historyAction);
-      },
-
-      // 下方向フィル（Cmd/Ctrl+D 相当）
-      // 範囲選択時: 選択先頭行の値を下の行へコピー
-      // 単一セル時: 直上セルの値をコピー
-      fillDown: () => {
-        const state = get();
-        if (!state.data) return;
-
-        const sel = state.selectedRange;
-        const beforeData = {
-          ...state.data,
-          rows: state.data.rows.map(row => [...row])
-        };
-        const newRows = state.data.rows.map(row => [...row]);
-
-        // 選択範囲は表示上の行位置。フィルターで隠れている行は飛ばして、
-        // 「画面に見えている並び」でフィルする
-        const rowMap = get().getVisibleRowMap();
-
-        if (sel && sel.endRow > sel.startRow) {
-          const sourceRows = toSourceRows(rowMap, sel.startRow, sel.endRow, state.data.rows.length);
-          if (sourceRows.length < 2) return;
-          const [srcRow, ...targetRows] = sourceRows;
-          for (let c = sel.startColumn; c <= sel.endColumn; c++) {
-            const srcVal = newRows[srcRow]?.[c] ?? '';
-            for (const r of targetRows) {
-              if (newRows[r]) newRows[r][c] = srcVal;
-            }
-          }
-        } else if (state.selectedCell && state.selectedCell.row > 0) {
-          const { row, column } = state.selectedCell;
-          // 直上「表示行」の値をコピーする
-          const targetRow = rowMap ? rowMap[row] ?? -1 : row;
-          const aboveRow = rowMap ? rowMap[row - 1] ?? -1 : row - 1;
-          if (targetRow < 0 || aboveRow < 0 || !newRows[targetRow]) return;
-          newRows[targetRow][column] = newRows[aboveRow]?.[column] ?? '';
-        } else {
-          return; // フィル対象なし
-        }
-
-        const afterData = { ...state.data, rows: newRows };
-        set({ data: afterData, hasUnsavedChanges: true });
-        get().addToHistory({
-          type: 'replace_all',
-          data: { beforeData, afterData, description: '下方向にフィル' },
-          timestamp: Date.now()
-        });
-      },
-
-      // フィルハンドルのドラッグによるフィル。
-      // origin ブロック（元の選択）は保持し、拡張された新規セルのみを埋める。
-      // 数値が等差数列なら系列を継続（例: 1,2,3 → 4,5,6）、それ以外は元パターンをタイル。
-      fillFromHandle: (origin, target) => {
-        const state = get();
-        if (!state.data) return;
-
-        const grewDown = target.endRow > origin.r2;
-        const grewRight = target.endColumn > origin.c2;
-        if (!grewDown && !grewRight) return;
-
-        const beforeData = {
-          ...state.data,
-          rows: state.data.rows.map(row => [...row])
-        };
-        const newRows = state.data.rows.map(row => [...row]);
-
-        // 元の値配列を count 個ぶん外挿する
-        const extrapolate = (srcValues: string[], count: number): string[] => {
-          const trimmed = srcValues.map(v => v.trim());
-          const nums = trimmed.map(v => Number(v));
-          const allNumeric =
-            trimmed.length > 0 &&
-            trimmed.every((v, i) => v !== '' && !Number.isNaN(nums[i]) && String(nums[i]) === v);
-
-          // 2つ以上の等差数列なら系列を継続
-          if (allNumeric && nums.length >= 2) {
-            const delta = nums[1] - nums[0];
-            const constant = nums.every(
-              (n, i) => i === 0 || Math.abs(n - nums[i - 1] - delta) < 1e-9
-            );
-            if (constant) {
-              const out: string[] = [];
-              let last = nums[nums.length - 1];
-              for (let k = 0; k < count; k++) {
-                last += delta;
-                out.push(String(last));
-              }
-              return out;
-            }
-          }
-
-          // それ以外（単一数値/文字列/非等差）は元パターンをタイル
-          return Array.from({ length: count }, (_, k) => srcValues[k % srcValues.length]);
-        };
-
-        // origin / target は表示上の行位置。フィルターで隠れている行は対象外にする
-        const rowMap = get().getVisibleRowMap();
-        const totalRows = state.data.rows.length;
-        const originRows = toSourceRows(rowMap, origin.r1, origin.r2, totalRows);
-        if (originRows.length === 0) return;
-
-        if (grewDown) {
-          const targetRows = toSourceRows(rowMap, origin.r2 + 1, target.endRow, totalRows);
-          if (targetRows.length === 0) return;
-          for (let c = origin.c1; c <= origin.c2; c++) {
-            const src = originRows.map(r => newRows[r]?.[c] ?? '');
-            const filled = extrapolate(src, targetRows.length);
-            targetRows.forEach((r, k) => {
-              if (newRows[r]) newRows[r][c] = filled[k];
-            });
-          }
-        } else if (grewRight) {
-          const count = target.endColumn - origin.c2;
-          for (const r of originRows) {
-            if (!newRows[r]) continue;
-            const src: string[] = [];
-            for (let c = origin.c1; c <= origin.c2; c++) src.push(newRows[r][c] ?? '');
-            const filled = extrapolate(src, count);
-            for (let k = 0; k < count; k++) {
-              newRows[r][origin.c2 + 1 + k] = filled[k];
-            }
-          }
-        }
-
-        const afterData = { ...state.data, rows: newRows };
-        set({ data: afterData, hasUnsavedChanges: true });
-        get().addToHistory({
-          type: 'replace_all',
-          data: {
-            beforeData,
-            afterData,
-            description: grewDown ? '下方向にフィル' : '右方向にフィル'
-          },
-          timestamp: Date.now()
-        });
-      },
-
-      // History operations
-      addToHistory: (action) => {
-        const state = get();
-        // ラベルが無ければ自動付与（履歴パネル表示用）
-        const labeledAction: HistoryAction = {
-          ...action,
-          label: action.label ?? describeHistoryAction(action),
-        };
-
-        const newHistory = state.history.slice(0, state.historyIndex + 1);
-        newHistory.push(labeledAction);
-
-        // Limit history size to prevent memory issues
-        const MAX_HISTORY_SIZE = 100;
-        if (newHistory.length > MAX_HISTORY_SIZE) {
-          newHistory.shift();
-        }
-
-        set({
-          history: newHistory,
-          historyIndex: newHistory.length - 1
-        });
-      },
-
-      undo: () => {
-        const state = get();
-        if (state.historyIndex < 0) return;
-
-        const action = state.history[state.historyIndex];
-        if (action) {
-          set({
-            data: action.data.beforeData,
-            historyIndex: state.historyIndex - 1,
-            hasUnsavedChanges: true
-          });
-        }
-      },
-
-      redo: () => {
-        const state = get();
-        if (state.historyIndex >= state.history.length - 1) return;
-
-        const action = state.history[state.historyIndex + 1];
-        if (action) {
-          set({
-            data: action.data.afterData,
-            historyIndex: state.historyIndex + 1,
-            hasUnsavedChanges: true
-          });
-        }
-      },
-
-      canUndo: () => {
-        const state = get();
-        return state.historyIndex >= 0;
-      },
-
-      canRedo: () => {
-        const state = get();
-        return state.historyIndex < state.history.length - 1;
-      },
-
-      // 履歴の任意地点へジャンプ（履歴パネルから呼ぶ）
-      // targetIndex === -1 は「最初の状態」（最古アクションの beforeData）を意味する
-      jumpToHistory: (targetIndex) => {
-        const state = get();
-        if (state.history.length === 0) return;
-
-        // 範囲を [-1, history.length - 1] にクランプ
-        const clamped = Math.max(-1, Math.min(targetIndex, state.history.length - 1));
-
-        const targetData =
-          clamped < 0
-            ? state.history[0]?.data.beforeData
-            : state.history[clamped]?.data.afterData;
-
-        if (!targetData) return;
-
-        set({
-          data: targetData,
-          historyIndex: clamped,
-          hasUnsavedChanges: true,
-          // ジャンプ後は選択がずれる可能性があるためクリア
-          selectedCell: null,
-          selectedRange: null,
-          editingCell: null,
-        });
-      },
-
-      // Row operations with history
-      addRow: (position, rowIndex) => {
-        const state = get();
-        if (!state.data) return;
-
-        const beforeData = {
-          ...state.data,
-          rows: state.data.rows.map(row => [...row])
-        };
-        const newRows = [...state.data.rows];
-        const newRow = new Array(state.data.headers.length).fill('');
-
-        // rowIndex は表示上の行位置なので、元データの行番号へ変換する
-        const sourceIndex =
-          rowIndex === undefined ? -1 : get().toSourceRowIndex(rowIndex);
-
-        // Handle empty table case
-        let insertIndex: number;
-        if (state.data.rows.length === 0) {
-          // If table is empty, always insert at index 0
-          insertIndex = 0;
-        } else if (sourceIndex < 0) {
-          // rowIndex 未指定、または表示範囲外なら末尾に追加
-          insertIndex = state.data.rows.length;
-        } else {
-          // Normal case: insert above or below the specified row
-          insertIndex = position === 'above' ? sourceIndex : sourceIndex + 1;
-        }
-        newRows.splice(insertIndex, 0, newRow);
-
-        const afterData = {
-          ...state.data,
-          rows: newRows
-        };
-
-        const historyAction: HistoryAction = {
-          type: 'add_row',
-          data: {
-            beforeData,
-            afterData,
-            selection: { row: insertIndex, column: 0, value: '' }
-          },
-          timestamp: Date.now()
-        };
-
-        set({
-          data: afterData,
-          hasUnsavedChanges: true
-        });
-
-        get().addToHistory(historyAction);
-      },
-
-      // 複数行をまとめて挿入（Excel挙動: N行選択 → N行挿入）
-      insertRows: (position, rowIndex, count) => {
-        const state = get();
-        if (!state.data || count <= 0) return;
-
-        const beforeData = {
-          ...state.data,
-          rows: state.data.rows.map(row => [...row])
-        };
-        const newRows = [...state.data.rows];
-        const newBlankRows = Array.from({ length: count }, () =>
-          new Array(state.data!.headers.length).fill('')
-        );
-
-        // rowIndex は表示上の行位置なので、元データの行番号へ変換する
-        const sourceIndex = get().toSourceRowIndex(rowIndex);
-
-        let insertIndex: number;
-        if (state.data.rows.length === 0) {
-          insertIndex = 0;
-        } else if (sourceIndex < 0) {
-          insertIndex = state.data.rows.length;
-        } else {
-          insertIndex = position === 'above' ? sourceIndex : sourceIndex + 1;
-        }
-        newRows.splice(insertIndex, 0, ...newBlankRows);
-
-        const afterData = { ...state.data, rows: newRows };
-
-        set({ data: afterData, hasUnsavedChanges: true });
-
-        get().addToHistory({
-          type: 'insert_rows',
-          data: {
-            beforeData,
-            afterData,
-            selection: { row: insertIndex, column: 0, value: '' },
-            description: `${count}行を挿入`
-          },
-          timestamp: Date.now()
-        });
-      },
-
-      deleteRow: (rowIndex) => {
-        const state = get();
-        if (!state.data) return;
-
-        // rowIndex は表示上の行位置なので、元データの行番号へ変換する
-        const sourceIndex = get().toSourceRowIndex(rowIndex);
-        if (sourceIndex < 0) return;
-
-        const beforeData = {
-          ...state.data,
-          rows: state.data.rows.map(row => [...row])
-        };
-        const newRows = [...state.data.rows];
-        newRows.splice(sourceIndex, 1);
-
-        const afterData = {
-          ...state.data,
-          rows: newRows
-        };
-
-        const historyAction: HistoryAction = {
-          type: 'delete_row',
-          data: {
-            beforeData,
-            afterData,
-            selection: { row: rowIndex, column: 0, value: '' }
-          },
-          timestamp: Date.now()
-        };
-
-        set({
-          data: afterData,
-          hasUnsavedChanges: true
-        });
-
-        get().addToHistory(historyAction);
-      },
-
-      // 複数行をまとめて削除（確認ダイアログなし・Undo可能）
-      deleteRows: (rowIndices) => {
-        const state = get();
-        if (!state.data || rowIndices.length === 0) return;
-
-        const beforeData = {
-          ...state.data,
-          rows: state.data.rows.map(row => [...row])
-        };
-
-        // rowIndices は表示上の行位置なので、元データの行番号へ変換する
-        const rowMap = get().getVisibleRowMap();
-        const sourceIndices = rowMap
-          ? rowIndices.map(i => (i >= 0 && i < rowMap.length ? rowMap[i] : -1)).filter(i => i >= 0)
-          : rowIndices;
-        if (sourceIndices.length === 0) return;
-
-        // 重複排除 & 降順ソートしてから splice することで index ズレを防ぐ
-        const sorted = [...new Set(sourceIndices)].sort((a, b) => b - a);
-        const newRows = [...state.data.rows];
-        sorted.forEach(i => {
-          if (i >= 0 && i < newRows.length) newRows.splice(i, 1);
-        });
-
-        const afterData = { ...state.data, rows: newRows };
-
-        set({
-          data: afterData,
-          hasUnsavedChanges: true,
-          selectedRange: null,
-          selectedCell: null,
-        });
-
-        get().addToHistory({
-          type: 'delete_rows',
-          data: {
-            beforeData,
-            afterData,
-            description: `${sorted.length}行を削除`
-          },
-          timestamp: Date.now()
-        });
-      },
-
-      // 現在の行選択（type: 'row'）をまとめて削除
-      deleteSelectedRows: () => {
-        const state = get();
-        const sel = state.selectedRange;
-        if (sel?.type !== 'row') return;
-        const indices: number[] = [];
-        for (let i = sel.startRow; i <= sel.endRow; i++) indices.push(i);
-        get().deleteRows(indices);
-      },
-
-      duplicateRow: (rowIndex) => {
-        const state = get();
-        if (!state.data) return;
-
-        // rowIndex は表示上の行位置なので、元データの行番号へ変換する
-        const sourceIndex = get().toSourceRowIndex(rowIndex);
-        if (sourceIndex < 0 || !state.data.rows[sourceIndex]) return;
-
-        const beforeData = {
-          ...state.data,
-          rows: state.data.rows.map(row => [...row])
-        };
-        const newRows = [...state.data.rows];
-        const duplicatedRow = [...state.data.rows[sourceIndex]];
-        newRows.splice(sourceIndex + 1, 0, duplicatedRow);
-
-        const afterData = {
-          ...state.data,
-          rows: newRows
-        };
-
-        const historyAction: HistoryAction = {
-          type: 'duplicate_row',
-          data: {
-            beforeData,
-            afterData,
-            selection: { row: rowIndex + 1, column: 0, value: '' }
-          },
-          timestamp: Date.now()
-        };
-
-        set({
-          data: afterData,
-          hasUnsavedChanges: true
-        });
-
-        get().addToHistory(historyAction);
-      },
-
-      // Column operations with history
-      addColumn: (position, columnIndex) => {
-        const state = get();
-        if (!state.data) return;
-
-        const beforeData = {
-          ...state.data,
-          rows: state.data.rows.map(row => [...row])
-        };
-        const insertIndex = position === 'before' ? columnIndex : columnIndex + 1;
-
-        const newHeaders = [...state.data.headers];
-        newHeaders.splice(insertIndex, 0, `Column ${state.data.headers.length + 1}`);
-
-        const newRows = state.data.rows.map(row => {
-          const newRow = [...row];
-          newRow.splice(insertIndex, 0, '');
-          return newRow;
-        });
-
-        const afterData = {
-          ...state.data,
-          headers: newHeaders,
-          rows: newRows
-        };
-
-        const historyAction: HistoryAction = {
-          type: 'add_column',
-          data: {
-            beforeData,
-            afterData,
-            selection: { row: 0, column: insertIndex, value: '' }
-          },
-          timestamp: Date.now()
-        };
-
-        set({
-          data: afterData,
-          hasUnsavedChanges: true
-        });
-
-        get().addToHistory(historyAction);
-      },
-
-      // 複数列をまとめて挿入
-      insertColumns: (position, columnIndex, count) => {
-        const state = get();
-        if (!state.data || count <= 0) return;
-
-        const beforeData = {
-          ...state.data,
-          rows: state.data.rows.map(row => [...row])
-        };
-        const insertIndex = position === 'before' ? columnIndex : columnIndex + 1;
-
-        const baseCount = state.data.headers.length;
-        const newColumnNames = Array.from({ length: count }, (_, i) => `Column ${baseCount + i + 1}`);
-
-        const newHeaders = [...state.data.headers];
-        newHeaders.splice(insertIndex, 0, ...newColumnNames);
-
-        const blanks = new Array(count).fill('');
-        const newRows = state.data.rows.map(row => {
-          const newRow = [...row];
-          newRow.splice(insertIndex, 0, ...blanks);
-          return newRow;
-        });
-
-        const afterData = { ...state.data, headers: newHeaders, rows: newRows };
-
-        set({ data: afterData, hasUnsavedChanges: true });
-
-        get().addToHistory({
-          type: 'insert_columns',
-          data: {
-            beforeData,
-            afterData,
-            selection: { row: 0, column: insertIndex, value: '' },
-            description: `${count}列を挿入`
-          },
-          timestamp: Date.now()
-        });
-      },
-
-      deleteColumn: (columnIndex) => {
-        const state = get();
-        if (!state.data) return;
-
-        const beforeData = {
-          ...state.data,
-          rows: state.data.rows.map(row => [...row])
-        };
-
-        const newHeaders = [...state.data.headers];
-        newHeaders.splice(columnIndex, 1);
-
-        const newRows = state.data.rows.map(row => {
-          const newRow = [...row];
-          newRow.splice(columnIndex, 1);
-          return newRow;
-        });
-
-        const afterData = {
-          ...state.data,
-          headers: newHeaders,
-          rows: newRows
-        };
-
-        const historyAction: HistoryAction = {
-          type: 'delete_column',
-          data: {
-            beforeData,
-            afterData,
-            selection: { row: 0, column: Math.max(0, columnIndex - 1), value: '' }
-          },
-          timestamp: Date.now()
-        };
-
-        set({
-          data: afterData,
-          hasUnsavedChanges: true
-        });
-
-        get().addToHistory(historyAction);
-      },
-
-      // 複数列をまとめて削除（確認ダイアログなし・Undo可能）
-      deleteColumns: (columnIndices) => {
-        const state = get();
-        if (!state.data || columnIndices.length === 0) return;
-
-        const beforeData = {
-          ...state.data,
-          rows: state.data.rows.map(row => [...row])
-        };
-
-        // 重複排除 & 降順ソートしてから splice することで index ズレを防ぐ
-        const sorted = [...new Set(columnIndices)].sort((a, b) => b - a);
-
-        const newHeaders = [...state.data.headers];
-        sorted.forEach(i => {
-          if (i >= 0 && i < newHeaders.length) newHeaders.splice(i, 1);
-        });
-
-        const newRows = state.data.rows.map(row => {
-          const newRow = [...row];
-          sorted.forEach(i => {
-            if (i >= 0 && i < newRow.length) newRow.splice(i, 1);
-          });
-          return newRow;
-        });
-
-        const afterData = { ...state.data, headers: newHeaders, rows: newRows };
-
-        set({
-          data: afterData,
-          hasUnsavedChanges: true,
-          selectedRange: null,
-          selectedCell: null,
-        });
-
-        get().addToHistory({
-          type: 'delete_columns',
-          data: {
-            beforeData,
-            afterData,
-            description: `${sorted.length}列を削除`
-          },
-          timestamp: Date.now()
-        });
-      },
-
-      // 現在の列選択（type: 'column'）をまとめて削除
-      deleteSelectedColumns: () => {
-        const state = get();
-        const sel = state.selectedRange;
-        if (sel?.type !== 'column') return;
-        const indices: number[] = [];
-        for (let i = sel.startColumn; i <= sel.endColumn; i++) indices.push(i);
-        get().deleteColumns(indices);
-      },
-
-      renameColumn: (columnIndex, newName) => {
-        const state = get();
-        if (!state.data) return;
-
-        const beforeData = {
-          ...state.data,
-          rows: state.data.rows.map(row => [...row])
-        };
-
-        const newHeaders = [...state.data.headers];
-        newHeaders[columnIndex] = newName;
-
-        const afterData = {
-          ...state.data,
-          headers: newHeaders
-        };
-
-        const historyAction: HistoryAction = {
-          type: 'rename_column',
-          data: {
-            beforeData,
-            afterData,
-            selection: { row: 0, column: columnIndex, value: newName }
-          },
-          timestamp: Date.now()
-        };
-
-        set({
-          data: afterData,
-          hasUnsavedChanges: true
-        });
-
-        get().addToHistory(historyAction);
-      },
-
-      // Batch operations with history
-      replaceAll: (newData, description) => {
-        const state = get();
-        if (!state.data) return;
-
-        const beforeData = {
-          ...state.data,
-          rows: state.data.rows.map(row => [...row])
-        };
-
-        const historyAction: HistoryAction = {
-          type: 'replace_all',
-          data: {
-            beforeData,
-            afterData: newData,
-            description: description || 'Replace all'
-          },
-          timestamp: Date.now()
-        };
-
-        set({
-          data: newData,
-          hasUnsavedChanges: true
-        });
-
-        get().addToHistory(historyAction);
-      },
-
-      // Column width operations
-      setColumnWidth: async (columnIndex, width) => {
-        const state = get();
-        const newColumnWidths = {
-          ...state.columnWidths,
-          [columnIndex]: width
-        };
-        set({ columnWidths: newColumnWidths });
-
-        // Auto-save view state
-        if (state.currentFilePath) {
-          try {
-            const { tauriAPI } = await import('../hooks/useTauri');
-            await tauriAPI.saveViewState(state.currentFilePath, {
-              columnWidths: newColumnWidths,
-              viewportRange: state.viewportRange,
-              defaultColumnWidth: state.defaultColumnWidth,
-            });
-          } catch (error) {
-            console.warn('Failed to save view state:', error);
-          }
-        }
-      },
-
-      getColumnWidth: (columnIndex) => {
-        const state = get();
-        return state.columnWidths[columnIndex] || state.defaultColumnWidth;
-      },
-
-      resetColumnWidths: () => {
-        set({ columnWidths: {} });
-      },
-
-      setWrapText: (wrap) => set({ wrapText: wrap }),
-      toggleWrapText: () => set((state) => ({ wrapText: !state.wrapText })),
-
-      // Search operations
-      setSearchQuery: (query, options) => {
-        set((state) => ({
-          searchQuery: query,
-          searchOptions: options ? { ...state.searchOptions, ...options } : state.searchOptions,
-        }));
-      },
-
-      performSearch: () => {
-        const state = get();
-        const { data, searchQuery, searchOptions } = state;
-
-        if (!data || !searchQuery || searchQuery.trim() === '') {
-          set({ searchResults: [], currentSearchIndex: -1 });
-          return;
-        }
-
+        return displayRows
+          .map((row) => (map ? (map[row] ?? -1) : row))
+          .filter((row) => row >= 0 && row < total);
+      };
+
+      const setFilters = (filters: FilterConfig[]) => {
+        set({ filters, pinnedRows: new Set() });
+        clampSelection();
+      };
+
+      const runSearch = (): CsvCell[] => {
+        const { searchQuery, searchOptions } = get();
+        const view = get().getFilteredData();
+        const matcher = searchPattern(searchQuery, searchOptions);
+        if (!view || !matcher) return [];
         const results: CsvCell[] = [];
-        const { caseSensitive, wholeWord, regex, columnIndex } = searchOptions;
-
-        // Build search regex if needed
-        let searchRegex: RegExp | null = null;
-        if (regex) {
-          try {
-            searchRegex = new RegExp(searchQuery, caseSensitive ? 'g' : 'gi');
-          } catch (e) {
-            console.error('Invalid regex:', e);
-            return;
-          }
-        }
-
-        // フィルター適用中は表示されている行だけを検索対象にする。
-        // ここで得られる rowIndex は表示上の行位置（＝選択やスクロールと同じ座標系）。
-        const viewRows = (get().getFilteredData() ?? data).rows;
-
-        // Search through all visible rows and columns
-        viewRows.forEach((row, rowIndex) => {
-          const columnsToSearch = columnIndex !== undefined ? [columnIndex] : row.map((_, idx) => idx);
-
-          columnsToSearch.forEach((colIdx) => {
-            const value = row[colIdx] || '';
-            let matches = false;
-
-            if (searchRegex) {
-              matches = searchRegex.test(value);
-            } else if (wholeWord) {
-              const searchText = caseSensitive ? searchQuery : searchQuery.toLowerCase();
-              const cellValue = caseSensitive ? value : value.toLowerCase();
-              matches = cellValue.split(/\s+/).some(word => word === searchText);
-            } else {
-              const searchText = caseSensitive ? searchQuery : searchQuery.toLowerCase();
-              const cellValue = caseSensitive ? value : value.toLowerCase();
-              matches = cellValue.includes(searchText);
-            }
-
-            if (matches) {
-              results.push({ row: rowIndex, column: colIdx, value });
-            }
+        view.rows.forEach((row, rowIndex) => {
+          row.forEach((value, column) => {
+            matcher.lastIndex = 0;
+            if (matcher.test(value)) results.push({ row: rowIndex, column, value });
           });
         });
+        return results;
+      };
 
-        set({
-          searchResults: results,
-          currentSearchIndex: results.length > 0 ? 0 : -1,
-        });
+      const goToResult = (index: number) => {
+        const result = get().searchResults[index];
+        if (!result) return;
+        set({ currentSearchIndex: index });
+        get().selectCell(result);
+      };
 
-        // Navigate to first result
-        if (results.length > 0) {
-          const firstResult = results[0];
-          get().selectCell(firstResult);
-
-          // Scroll to the first result if callback is registered
-          const { scrollToCell } = get();
-          if (scrollToCell) {
-            scrollToCell(firstResult.row, firstResult.column);
-          }
+      const replaceResults = (results: CsvCell[], replaceText: string, label: string) => {
+        const { data, searchQuery, searchOptions } = get();
+        const matcher = searchPattern(searchQuery, searchOptions);
+        if (!data || !matcher || results.length === 0) return;
+        const updates = new Map<number, string[]>();
+        for (const { row: displayRow, column } of results) {
+          const [row] = toSource([displayRow]);
+          if (row === undefined) continue;
+          const values = updates.get(row) ?? [...data.rows[row]];
+          matcher.lastIndex = 0;
+          // 正規表現のときだけ $1 などの参照を有効にする
+          values[column] = searchOptions.regex
+            ? values[column].replace(matcher, replaceText)
+            : values[column].replace(matcher, () => replaceText);
+          updates.set(row, values);
         }
-      },
-
-      clearSearch: () => {
-        set({
-          searchResults: [],
-          currentSearchIndex: -1,
-          searchQuery: '',
+        const [first] = updates.keys();
+        if (first === undefined) return;
+        commit(withRows(data, updates), label, {
+          target: targetOf(data, first, results[0].column),
+          pin: [...updates.keys()].map((row) => data.rowIds[row]),
         });
-      },
+      };
 
-      nextSearchResult: () => {
-        const { searchResults, currentSearchIndex, scrollToCell } = get();
-        if (searchResults.length === 0) return;
-
-        const nextIndex = (currentSearchIndex + 1) % searchResults.length;
-        set({ currentSearchIndex: nextIndex });
-        const nextResult = searchResults[nextIndex];
-        get().selectCell(nextResult);
-
-        // Scroll to the cell if callback is registered
-        if (scrollToCell) {
-          scrollToCell(nextResult.row, nextResult.column);
-        }
-      },
-
-      previousSearchResult: () => {
-        const { searchResults, currentSearchIndex, scrollToCell } = get();
-        if (searchResults.length === 0) return;
-
-        const prevIndex = currentSearchIndex === 0 ? searchResults.length - 1 : currentSearchIndex - 1;
-        set({ currentSearchIndex: prevIndex });
-        const prevResult = searchResults[prevIndex];
-        get().selectCell(prevResult);
-
-        // Scroll to the cell if callback is registered
-        if (scrollToCell) {
-          scrollToCell(prevResult.row, prevResult.column);
-        }
-      },
-
-      replaceCurrentResult: (replaceText: string) => {
-        const { searchResults, currentSearchIndex, data, searchQuery, searchOptions } = get();
-        if (!data || searchResults.length === 0 || currentSearchIndex < 0) return;
-
-        const currentResult = searchResults[currentSearchIndex];
-        const { column, value } = currentResult;
-
-        // 検索結果の row は表示上の行位置なので、元データの行番号へ変換する
-        const row = get().toSourceRowIndex(currentResult.row);
-        if (row < 0 || !data.rows[row]) return;
-
-        // Save state for undo
-        const beforeData = JSON.parse(JSON.stringify(data));
-
-        // Perform replacement - replace only the matched part
-        const newData = { ...data };
-        newData.rows = [...data.rows];
-        newData.rows[row] = [...data.rows[row]];
-
-        let newValue = value;
-        const { caseSensitive, wholeWord, regex } = searchOptions;
-
-        if (regex) {
-          // Use regex replacement
-          try {
-            const re = new RegExp(searchQuery, caseSensitive ? 'g' : 'gi');
-            newValue = value.replace(re, replaceText);
-          } catch (e) {
-            console.error('Invalid regex:', e);
-            return;
-          }
-        } else if (wholeWord) {
-          // Replace whole word only
-          const words = value.split(/(\s+)/); // Keep whitespace
-          const searchText = caseSensitive ? searchQuery : searchQuery.toLowerCase();
-          newValue = words.map(word => {
-            const compareWord = caseSensitive ? word : word.toLowerCase();
-            return compareWord === searchText ? replaceText : word;
-          }).join('');
-        } else {
-          // Simple partial match replacement
-          if (caseSensitive) {
-            newValue = value.replace(searchQuery, replaceText);
-          } else {
-            const index = value.toLowerCase().indexOf(searchQuery.toLowerCase());
-            if (index !== -1) {
-              newValue = value.substring(0, index) + replaceText + value.substring(index + searchQuery.length);
-            }
-          }
-        }
-
-        newData.rows[row][column] = newValue;
-
-        // Add to history
-        get().addToHistory({
-          type: 'replace_current',
-          data: {
-            beforeData,
-            afterData: newData,
-            description: 'Replace text',
-          },
-          timestamp: Date.now(),
-        });
-
-        set({
-          data: newData,
-          hasUnsavedChanges: true,
-        });
-
-        // Move to next result
-        get().nextSearchResult();
-      },
-
-      replaceAllResults: (replaceText: string) => {
-        const { searchResults, data, searchQuery, searchOptions } = get();
-        if (!data || searchResults.length === 0) return;
-
-        // Save state for undo
-        const beforeData = JSON.parse(JSON.stringify(data));
-
-        // Perform all replacements
-        const newData = { ...data };
-        newData.rows = data.rows.map(row => [...row]);
-
-        const { caseSensitive, wholeWord, regex } = searchOptions;
-
-        // 検索結果の row は表示上の行位置なので、元データの行番号へ変換する
-        const rowMap = get().getVisibleRowMap();
-
-        searchResults.forEach(result => {
-          const { column, value } = result;
-          const row = rowMap
-            ? (result.row >= 0 && result.row < rowMap.length ? rowMap[result.row] : -1)
-            : result.row;
-          if (row < 0 || !newData.rows[row]) return;
-          let newValue = value;
-
-          if (regex) {
-            // Use regex replacement
-            try {
-              const re = new RegExp(searchQuery, caseSensitive ? 'g' : 'gi');
-              newValue = value.replace(re, replaceText);
-            } catch (e) {
-              console.error('Invalid regex:', e);
-              return;
-            }
-          } else if (wholeWord) {
-            // Replace whole word only
-            const words = value.split(/(\s+)/); // Keep whitespace
-            const searchText = caseSensitive ? searchQuery : searchQuery.toLowerCase();
-            newValue = words.map(word => {
-              const compareWord = caseSensitive ? word : word.toLowerCase();
-              return compareWord === searchText ? replaceText : word;
-            }).join('');
-          } else {
-            // Simple partial match replacement - replace first occurrence
-            if (caseSensitive) {
-              newValue = value.replace(searchQuery, replaceText);
-            } else {
-              const index = value.toLowerCase().indexOf(searchQuery.toLowerCase());
-              if (index !== -1) {
-                newValue = value.substring(0, index) + replaceText + value.substring(index + searchQuery.length);
-              }
-            }
-          }
-
-          newData.rows[row][column] = newValue;
-        });
-
-        // Add to history
-        get().addToHistory({
-          type: 'replace_all',
-          data: {
-            beforeData,
-            afterData: newData,
-            description: `Replace all (${searchResults.length} occurrences)`,
-          },
-          timestamp: Date.now(),
-        });
-
-        set({
-          data: newData,
-          hasUnsavedChanges: true,
-        });
-
-        // Clear search after replacing all
-        get().clearSearch();
-      },
-
-      setScrollToCell: (callback) => set({ scrollToCell: callback }),
-
-      // AI Assistant actions
-      addAiMessage: (message) => {
-        const state = get();
-        set({ aiMessages: [...state.aiMessages, message] });
-      },
-
-      setAiPendingChanges: (changes) => set({ aiPendingChanges: changes }),
-
-      clearAiMessages: () => set({ aiMessages: [], aiPendingChanges: null }),
-
-      markSaved: () => set({ hasUnsavedChanges: false }),
-
-      reset: () => set({
+      return {
         data: null,
+        baseline: null,
         currentFilePath: null,
         isLoading: false,
-        error: null,
-        selectedCell: null,
-        selectedRange: null,
-        editingCell: null,
-        hasUnsavedChanges: false,
-        clipboard: null,
-        filters: [],
-        sorts: [],
-        history: [],
-        historyIndex: -1,
-        viewportRange: {
-          startRow: 0,
-          endRow: 50,
-          startColumn: 0,
-          endColumn: 10
-        },
-        columnWidths: {},
-        defaultColumnWidth: 150,
         wrapText: false,
-        currentSort: { columns: [] },
+        clipboard: null,
+        searchOptions: { caseSensitive: false, wholeWord: false, regex: false },
         aiMessages: [],
         aiPendingChanges: null,
-        cellValidationErrors: {}
-      }),
+        ...freshDocument,
 
-      createNewCsv: () => {
-        const newData: CsvData = {
-          headers: ['Column 1'],
-          rows: [['']], // デフォルトで1行を追加
-          metadata: {
-            filename: 'Untitled',
-            path: '',
-            rowCount: 1,
-            columnCount: 1,
-            hasHeaders: true,
-            delimiter: ',',
-            encoding: 'UTF-8',
-            fileSize: 0,
-            lastModified: new Date().toISOString()
+        // ---- ファイル ----
+
+        loadFile: async (raw, filePath) => {
+          const data = trackData(raw);
+          set({
+            ...freshDocument,
+            data,
+            baseline: data,
+            currentFilePath: filePath,
+            columnWidths: autoFitAll(data),
+            selectedCell: data.rows.length > 0 ? { row: 0, column: 0, value: "" } : null,
+          });
+
+          const [sort, view] = await Promise.all([
+            tauriAPI.loadSortState(filePath),
+            tauriAPI.loadViewState(filePath),
+          ]);
+          // 読み込みを待つ間に別のファイルへ切り替わっていたら何もしない
+          if (get().baseline !== data) return;
+          const saved = Object.entries(view?.columnWidths ?? {})
+            .filter(([index]) => data.columnIds[Number(index)] !== undefined)
+            .map(([index, width]) => [data.columnIds[Number(index)], width]);
+          set({
+            columnWidths: { ...get().columnWidths, ...Object.fromEntries(saved) },
+            currentSort: {
+              columns: (sort?.columns ?? []).filter((c) => c.column_index < data.headers.length),
+            },
+          });
+        },
+
+        loadPasted: (raw) => {
+          const data = trackData(raw);
+          set({
+            ...freshDocument,
+            data,
+            baseline: null,
+            currentFilePath: null,
+            columnWidths: autoFitAll(data),
+            selectedCell: data.rows.length > 0 ? { row: 0, column: 0, value: "" } : null,
+          });
+        },
+
+        createNewCsv: () => {
+          const columns = 5;
+          const rows = 20;
+          const data = trackData({
+            headers: range(1, columns).map((n) => `列${n}`),
+            rows: range(1, rows).map(() => new Array(columns).fill("")),
+            metadata: {
+              filename: "無題",
+              path: "",
+              rowCount: rows,
+              columnCount: columns,
+              hasHeaders: true,
+              delimiter: ",",
+              encoding: "UTF-8",
+              fileSize: 0,
+              lastModified: new Date().toISOString(),
+            },
+          });
+          set({
+            ...freshDocument,
+            data,
+            baseline: null,
+            currentFilePath: null,
+            selectedCell: { row: 0, column: 0, value: "" },
+          });
+        },
+
+        markSaved: (savedData, filePath, metadata) => {
+          const current = get().data;
+          if (!current) return;
+          const update = (data: TrackedCsvData) =>
+            metadata ? { ...data, metadata: { ...data.metadata, ...metadata } } : data;
+          const baseline = update(savedData);
+          set({
+            // 保存中に編集が進んでいたら、その分は未保存のまま残す
+            data: current === savedData ? baseline : update(current),
+            baseline,
+            currentFilePath: filePath,
+          });
+        },
+
+        setLoading: (isLoading) => set({ isLoading }),
+
+        notify: (message, { tone = "info", undoable = false } = {}) =>
+          set({ notice: { id: ++noticeId, message, tone, undoable } }),
+        dismissNotice: () => set({ notice: null }),
+
+        // ---- 選択 ----
+
+        selectCell: (cell) => {
+          const value = cell ? (get().getFilteredData()?.rows[cell.row]?.[cell.column] ?? "") : "";
+          set({
+            selectedCell: cell && { row: cell.row, column: cell.column, value },
+            selectedRange: null,
+          });
+        },
+        selectRange: (selectedRange) => set({ selectedRange, selectedCell: null }),
+
+        selectRow: (rowIndex, opts) => {
+          const { data, selectedRange: previous } = get();
+          if (!data) return;
+          const anchor =
+            opts?.extend && previous?.type === "row"
+              ? (previous.anchorRow ?? previous.startRow)
+              : rowIndex;
+          get().selectRange({
+            type: "row",
+            startRow: Math.min(anchor, rowIndex),
+            startColumn: 0,
+            endRow: Math.max(anchor, rowIndex),
+            endColumn: data.headers.length - 1,
+            anchorRow: anchor,
+            anchorColumn: 0,
+            focusRow: rowIndex,
+            focusColumn: 0,
+          });
+        },
+
+        selectColumn: (columnIndex, opts) => {
+          const { selectedRange: previous } = get();
+          const view = get().getFilteredData();
+          if (!view) return;
+          const anchor =
+            opts?.extend && previous?.type === "column"
+              ? (previous.anchorColumn ?? previous.startColumn)
+              : columnIndex;
+          get().selectRange({
+            type: "column",
+            startRow: 0,
+            startColumn: Math.min(anchor, columnIndex),
+            endRow: view.rows.length - 1,
+            endColumn: Math.max(anchor, columnIndex),
+            anchorRow: 0,
+            anchorColumn: anchor,
+            // 縦方向のスクロール位置は動かさない
+            focusRow: 0,
+            focusColumn: columnIndex,
+          });
+        },
+
+        selectAll: () => {
+          const view = get().getFilteredData();
+          if (!view || view.rows.length === 0) return;
+          get().selectRange({
+            type: "range",
+            startRow: 0,
+            startColumn: 0,
+            endRow: view.rows.length - 1,
+            endColumn: view.headers.length - 1,
+            anchorRow: 0,
+            anchorColumn: 0,
+            focusRow: 0,
+            focusColumn: 0,
+          });
+        },
+
+        extendSelection: (cell) => {
+          const anchor = selectActiveCell(get());
+          if (!anchor) return get().selectCell(cell);
+          if (anchor.row === cell.row && anchor.column === cell.column) {
+            return get().selectCell(cell);
           }
-        };
-        const firstCell: CsvCell = {
-          row: 0,
-          column: 0,
-          value: ''
-        };
-        set({
-          data: newData,
-          currentFilePath: null,
-          error: null,
-          selectedCell: firstCell,
-          selectedRange: null,
-          editingCell: firstCell, // 最初のセルを編集モードにする
-          hasUnsavedChanges: true,
-          filters: [],
-          sorts: [],
-          currentSort: { columns: [] },
-          history: [],
-          historyIndex: -1,
-          searchResults: [],
-          currentSearchIndex: -1,
-          searchQuery: '',
-          columnWidths: {}
-        });
-      }
-    }),
-    { name: 'csv-store' }
+          get().selectRange({
+            type: "range",
+            startRow: Math.min(anchor.row, cell.row),
+            startColumn: Math.min(anchor.column, cell.column),
+            endRow: Math.max(anchor.row, cell.row),
+            endColumn: Math.max(anchor.column, cell.column),
+            anchorRow: anchor.row,
+            anchorColumn: anchor.column,
+            focusRow: cell.row,
+            focusColumn: cell.column,
+          });
+        },
+
+        // ---- セルの編集 ----
+
+        startEditing: ({ row, column }, draft) => {
+          const value = get().getFilteredData()?.rows[row]?.[column];
+          if (value === undefined && !get().data?.rows.length) return;
+          const cell = { row, column, value: value ?? "" };
+          set({
+            editingCell: cell,
+            editDraft: draft ?? cell.value,
+            selectedCell: cell,
+            selectedRange: null,
+          });
+        },
+        setEditDraft: (editDraft) => set({ editDraft }),
+        cancelEditing: () => set({ editingCell: null, editDraft: "" }),
+        commitEditing: () => {
+          const { editingCell, editDraft } = get();
+          if (!editingCell) return;
+          set({ editingCell: null, editDraft: "" });
+          get().updateCell(editingCell, editDraft);
+        },
+
+        updateCell: ({ row, column }, value) => {
+          const { data } = get();
+          const [source] = toSource([row]);
+          if (!data || source === undefined) return;
+          if ((data.rows[source][column] ?? "") === value) return;
+          const values = [...data.rows[source]];
+          values[column] = value;
+          commit(
+            withRows(data, new Map([[source, values]])),
+            `${cellAddress(source, column)} を${preview(value)}に変更`,
+            {
+              target: targetOf(data, source, column),
+              pin: [data.rowIds[source]],
+              quiet: true,
+            }
+          );
+          const { selectedCell } = get();
+          if (selectedCell) get().selectCell(selectedCell);
+        },
+
+        // ---- 絞り込み ----
+
+        addFilter: (filter) => {
+          const { data, filters } = get();
+          if (!data) return;
+          const column = filter?.column ?? selectActiveCell(get())?.column ?? 0;
+          const samples = data.rows
+            .slice(0, 50)
+            .map((row) => row[column] ?? "")
+            .filter((value) => value.trim() !== "");
+          const numeric = samples.length > 0 && samples.every(isNumeric);
+          setFilters([
+            ...filters,
+            {
+              id: crypto.randomUUID(),
+              column,
+              operator: numeric ? "equals" : "contains",
+              value: "",
+              dataType: numeric ? "number" : "text",
+              isActive: true,
+              ...filter,
+            },
+          ]);
+        },
+        updateFilter: (id, updates) =>
+          setFilters(get().filters.map((f) => (f.id === id ? { ...f, ...updates } : f))),
+        removeFilter: (id) => setFilters(get().filters.filter((f) => f.id !== id)),
+        clearFilters: () => setFilters([]),
+
+        getVisibleRowMap: () => visibleRows(get())?.map ?? null,
+        getFilteredData: () => visibleRows(get())?.view ?? null,
+
+        // ---- 並べ替え・移動 ----
+
+        applySorting: (sortState) => {
+          const { data, currentFilePath } = get();
+          if (!data || sortState.columns.length === 0) return;
+          const names = sortState.columns.map(
+            (c) =>
+              `「${columnName(data.headers, c.column_index)}」の${c.direction === "Ascending" ? "昇順" : "降順"}`
+          );
+          commit(sortRows(data, sortState), `${names.join("、")}で並べ替え`, {
+            state: { currentSort: sortState },
+          });
+          if (currentFilePath) void tauriAPI.saveSortState(currentFilePath, sortState);
+        },
+
+        clearSorting: () => {
+          const { data, baseline, currentFilePath } = get();
+          if (!data) return;
+          const none: SortState = { columns: [] };
+          commit(restoreRowOrder(data, baseline), "並べ替えを解除", {
+            state: { currentSort: none },
+          });
+          if (currentFilePath) void tauriAPI.saveSortState(currentFilePath, none);
+        },
+
+        moveRows: (start, end, before) => {
+          const { data } = get();
+          if (!data || (before >= start && before <= end + 1)) return;
+          const moving = toSource(range(start, end));
+          if (moving.length === 0) return;
+          const visibleCount = get().getFilteredData()?.rows.length ?? 0;
+          // 末尾への移動は「見えている最後の行の次」
+          const target =
+            before < visibleCount
+              ? toSource([before])[0]
+              : toSource([visibleCount - 1])[0] + 1;
+          const isMoving = new Set(moving);
+          const rest = range(0, data.rows.length - 1).filter((i) => !isMoving.has(i));
+          const at = rest.filter((i) => i < target).length;
+          const order = [...rest.slice(0, at), ...moving, ...rest.slice(at)];
+          commit(
+            {
+              ...data,
+              rows: order.map((i) => data.rows[i]),
+              rowIds: order.map((i) => data.rowIds[i]),
+            },
+            moving.length > 1 ? `${moving.length}行を移動` : "行を移動",
+            { state: { currentSort: { columns: [] } } }
+          );
+          const first = before > end ? before - moving.length : before;
+          get().selectRow(first);
+          if (moving.length > 1) get().selectRow(first + moving.length - 1, { extend: true });
+        },
+
+        moveColumns: (start, end, before) => {
+          const { data } = get();
+          if (!data || (before >= start && before <= end + 1)) return;
+          const moving = range(start, end);
+          const rest = range(0, data.headers.length - 1).filter((i) => i < start || i > end);
+          const at = rest.filter((i) => i < before).length;
+          const order = [...rest.slice(0, at), ...moving, ...rest.slice(at)];
+          commit(
+            {
+              ...data,
+              headers: order.map((i) => data.headers[i]),
+              columnIds: order.map((i) => data.columnIds[i]),
+              rows: data.rows.map((row) => order.map((i) => row[i] ?? "")),
+            },
+            moving.length > 1
+              ? `${moving.length}列を移動`
+              : `「${columnName(data.headers, start)}」列を移動`
+          );
+          const first = before > end ? before - moving.length : before;
+          get().selectColumn(first);
+          if (moving.length > 1) get().selectColumn(first + moving.length - 1, { extend: true });
+        },
+
+        // ---- コピー・貼り付け ----
+
+        copySelection: async () => {
+          const view = get().getFilteredData();
+          const bounds = selectBounds(get());
+          if (!view || !bounds) return;
+          const cells = view.rows
+            .slice(bounds.startRow, bounds.endRow + 1)
+            .map((row) =>
+              range(bounds.startColumn, bounds.endColumn).map((column) => row[column] ?? "")
+            );
+          if (cells.length === 0) return;
+          set({ clipboard: cells });
+          try {
+            await tauriAPI.copySelectionToClipboard(cells);
+          } catch {
+            // アプリ内での貼り付けには内部の控えを使えるので、操作は止めない
+          }
+        },
+
+        cutSelection: () => {
+          void get().copySelection();
+          get().deleteSelection();
+        },
+
+        paste: async () => {
+          const systemText = await tauriAPI.readClipboardText();
+          const { data, clipboard } = get();
+          const bounds = selectBounds(get());
+          if (!data) return;
+
+          // 自分がコピーした内容のままなら、改行などを保った内部の控えを使う
+          const isOwnCopy =
+            clipboard !== null && (!systemText || systemText === toClipboardText(clipboard));
+          let cells = isOwnCopy ? clipboard : systemText ? parseTableText(systemText) : null;
+          if (!cells) return get().notify("貼り付ける内容がありません");
+          if (!bounds) return get().notify("貼り付け先のセルを選んでください");
+
+          // 1つの値を範囲に貼るときは、選択範囲全体に入れる
+          if (cells.length === 1 && cells[0].length === 1) {
+            const [[value]] = cells;
+            cells = range(bounds.startRow, bounds.endRow).map(() =>
+              range(bounds.startColumn, bounds.endColumn).map(() => value)
+            );
+          }
+
+          const width = largest(cells.map((row) => row.length));
+          const missingColumns = Math.max(0, bounds.startColumn + width - data.headers.length);
+          const headers = [...data.headers, ...defaultColumnNames(data, missingColumns)];
+          const columnIds =
+            missingColumns > 0
+              ? [...data.columnIds, ...newIds(missingColumns)]
+              : data.columnIds;
+          const pad = new Array(missingColumns).fill("");
+          const rows = missingColumns > 0 ? data.rows.map((row) => [...row, ...pad]) : [...data.rows];
+          const rowIds = [...data.rowIds];
+
+          const visibleCount = get().getFilteredData()?.rows.length ?? 0;
+          const touched: number[] = [];
+          cells.forEach((values, i) => {
+            const displayRow = bounds.startRow + i;
+            let row = displayRow < visibleCount ? toSource([displayRow])[0] : -1;
+            if (row < 0) {
+              row = rows.length;
+              rows.push(new Array(headers.length).fill(""));
+              rowIds.push(...newIds(1));
+            }
+            const next = [...rows[row]];
+            values.forEach((value, j) => {
+              next[bounds.startColumn + j] = value;
+            });
+            rows[row] = next;
+            touched.push(row);
+          });
+
+          const count = cells.reduce((sum, row) => sum + row.length, 0);
+          commit({ ...data, headers, columnIds, rows, rowIds }, `${count}個のセルに貼り付け`, {
+            target: { rowId: rowIds[touched[0]], columnId: columnIds[bounds.startColumn] },
+            pin: touched.map((row) => rowIds[row]),
+          });
+          if (count > 1) {
+            get().selectCell({ row: bounds.startRow, column: bounds.startColumn });
+            get().extendSelection({
+              row: bounds.startRow + cells.length - 1,
+              column: bounds.startColumn + width - 1,
+            });
+          }
+        },
+
+        deleteSelection: () => {
+          const { data } = get();
+          const bounds = selectBounds(get());
+          if (!data || !bounds) return;
+          const updates = new Map<number, string[]>();
+          let count = 0;
+          for (const row of toSource(range(bounds.startRow, bounds.endRow))) {
+            const values = [...data.rows[row]];
+            let changed = false;
+            for (let c = bounds.startColumn; c <= bounds.endColumn; c++) {
+              if (!values[c]) continue;
+              values[c] = "";
+              changed = true;
+              count++;
+            }
+            if (changed) updates.set(row, values);
+          }
+          if (count === 0) return;
+          const [first] = updates.keys();
+          commit(withRows(data, updates), `${count}個のセルの内容を消去`, {
+            target: targetOf(data, first, bounds.startColumn),
+            pin: [...updates.keys()].map((row) => data.rowIds[row]),
+            quiet: count === 1,
+          });
+        },
+
+        // ---- フィル ----
+
+        // 範囲選択時は先頭行の値を下へ、単一セルなら直上の値をコピーする
+        fillDown: () => {
+          const { data } = get();
+          const bounds = selectBounds(get());
+          if (!data || !bounds) return;
+          const single = bounds.startRow === bounds.endRow;
+          if (single && bounds.startRow === 0) return;
+          const [from, ...targets] = toSource(
+            range(single ? bounds.startRow - 1 : bounds.startRow, bounds.endRow)
+          );
+          const updates = new Map<number, string[]>();
+          for (const row of targets) {
+            const values = [...data.rows[row]];
+            for (let c = bounds.startColumn; c <= bounds.endColumn; c++) {
+              values[c] = data.rows[from][c] ?? "";
+            }
+            updates.set(row, values);
+          }
+          if (updates.size === 0) return;
+          commit(withRows(data, updates), "上の値を下へコピー", {
+            target: targetOf(data, targets[0], bounds.startColumn),
+            pin: targets.map((row) => data.rowIds[row]),
+            quiet: single,
+          });
+        },
+
+        // 元の範囲は変えず、広げた部分だけを埋める
+        fillFromHandle: (origin, target) => {
+          const { data } = get();
+          if (!data) return;
+          const down = target.endRow > origin.endRow;
+          const right = target.endColumn > origin.endColumn;
+          if (!down && !right) return;
+
+          const source = toSource(range(origin.startRow, origin.endRow));
+          const updates = new Map<number, string[]>();
+          if (down) {
+            const targets = toSource(range(origin.endRow + 1, target.endRow));
+            for (const row of targets) updates.set(row, [...data.rows[row]]);
+            for (let c = origin.startColumn; c <= origin.endColumn; c++) {
+              const filled = extrapolate(
+                source.map((row) => data.rows[row][c] ?? ""),
+                targets.length
+              );
+              targets.forEach((row, k) => {
+                updates.get(row)![c] = filled[k];
+              });
+            }
+          } else {
+            for (const row of source) {
+              const values = [...data.rows[row]];
+              const filled = extrapolate(
+                values.slice(origin.startColumn, origin.endColumn + 1),
+                target.endColumn - origin.endColumn
+              );
+              filled.forEach((value, k) => {
+                values[origin.endColumn + 1 + k] = value;
+              });
+              updates.set(row, values);
+            }
+          }
+          const [first] = updates.keys();
+          if (first === undefined) return;
+          commit(withRows(data, updates), down ? "下方向に連続入力" : "右方向に連続入力", {
+            target: targetOf(data, first, down ? origin.startColumn : origin.endColumn + 1),
+            pin: [...updates.keys()].map((row) => data.rowIds[row]),
+          });
+          get().selectCell({ row: target.startRow, column: target.startColumn });
+          get().extendSelection({ row: target.endRow, column: target.endColumn });
+        },
+
+        // ---- 履歴 ----
+
+        undo: () => {
+          const { history, historyIndex } = get();
+          const action = history[historyIndex];
+          if (action) travel(action.before, historyIndex - 1, action.target);
+        },
+        redo: () => {
+          const { history, historyIndex } = get();
+          const action = history[historyIndex + 1];
+          if (action) travel(action.after, historyIndex + 1, action.target);
+        },
+        canUndo: () => get().historyIndex >= 0,
+        canRedo: () => get().historyIndex < get().history.length - 1,
+
+        // -1 は、残っている最も古い履歴より前の状態を表す
+        jumpToHistory: (targetIndex) => {
+          const { history } = get();
+          if (history.length === 0) return;
+          const index = Math.max(-1, Math.min(targetIndex, history.length - 1));
+          travel(
+            index < 0 ? history[0].before : history[index].after,
+            index,
+            history[index]?.target
+          );
+        },
+
+        // ---- 行 ----
+
+        insertRows: (position, rowIndex, count) => {
+          const { data } = get();
+          if (!data || count <= 0) return;
+          const [source] = toSource([rowIndex]);
+          const at =
+            source === undefined ? data.rows.length : position === "above" ? source : source + 1;
+          const ids = newIds(count);
+          const blank = ids.map(() => new Array(data.headers.length).fill(""));
+          commit(
+            {
+              ...data,
+              rows: [...data.rows.slice(0, at), ...blank, ...data.rows.slice(at)],
+              rowIds: [...data.rowIds.slice(0, at), ...ids, ...data.rowIds.slice(at)],
+            },
+            count > 1 ? `${count}行を挿入` : "行を挿入",
+            { pin: ids }
+          );
+          const first = get().getFilteredData()?.rowIds.indexOf(ids[0]) ?? -1;
+          const column = selectActiveCell(get())?.column ?? 0;
+          if (first >= 0) get().selectCell({ row: first, column });
+        },
+
+        appendRow: () => {
+          const { data } = get();
+          if (!data) return;
+          const [id] = newIds(1);
+          commit(
+            {
+              ...data,
+              rows: [...data.rows, new Array(data.headers.length).fill("")],
+              rowIds: [...data.rowIds, id],
+            },
+            "末尾に行を追加",
+            { pin: [id], quiet: true }
+          );
+          const row = get().getFilteredData()?.rowIds.indexOf(id) ?? -1;
+          if (row >= 0) get().selectCell({ row, column: 0 });
+        },
+
+        deleteRows: (rowIndices) => {
+          const { data } = get();
+          const removing = new Set(toSource(rowIndices));
+          if (!data || removing.size === 0) return;
+          const keep = (_: unknown, i: number) => !removing.has(i);
+          commit(
+            { ...data, rows: data.rows.filter(keep), rowIds: data.rowIds.filter(keep) },
+            `${removing.size}行を削除`
+          );
+          const remaining = get().getFilteredData()?.rows.length ?? 0;
+          const row = Math.min(smallest(rowIndices), remaining - 1);
+          get().selectCell(
+            row >= 0 ? { row, column: selectActiveCell(get())?.column ?? 0 } : null
+          );
+        },
+
+        deleteSourceRows: (rowIndices, label) => {
+          const { data } = get();
+          const removing = new Set(rowIndices);
+          if (!data || removing.size === 0) return;
+          const keep = (_: unknown, i: number) => !removing.has(i);
+          commit(
+            { ...data, rows: data.rows.filter(keep), rowIds: data.rowIds.filter(keep) },
+            label
+          );
+          clampSelection();
+        },
+
+        duplicateRows: (rowIndices) => {
+          const { data } = get();
+          const source = toSource(rowIndices);
+          if (!data || source.length === 0) return;
+          const at = largest(source) + 1;
+          const ids = newIds(source.length);
+          commit(
+            {
+              ...data,
+              rows: [
+                ...data.rows.slice(0, at),
+                ...source.map((i) => [...data.rows[i]]),
+                ...data.rows.slice(at),
+              ],
+              rowIds: [...data.rowIds.slice(0, at), ...ids, ...data.rowIds.slice(at)],
+            },
+            source.length > 1 ? `${source.length}行を複製` : "行を複製",
+            { pin: ids }
+          );
+          const first = get().getFilteredData()?.rowIds.indexOf(ids[0]) ?? -1;
+          if (first < 0) return;
+          get().selectRow(first);
+          if (ids.length > 1) get().selectRow(first + ids.length - 1, { extend: true });
+        },
+
+        // ---- 列 ----
+
+        insertColumns: (position, columnIndex, count) => {
+          const { data } = get();
+          if (!data || count <= 0) return;
+          const at = position === "before" ? columnIndex : columnIndex + 1;
+          const insert = <T>(list: T[], items: T[]) => [
+            ...list.slice(0, at),
+            ...items,
+            ...list.slice(at),
+          ];
+          const blank = new Array(count).fill("");
+          commit(
+            {
+              ...data,
+              headers: insert(data.headers, defaultColumnNames(data, count)),
+              columnIds: insert(data.columnIds, newIds(count)),
+              rows: data.rows.map((row) => insert(row, blank)),
+            },
+            count > 1 ? `${count}列を挿入` : "列を挿入"
+          );
+          get().selectColumn(at);
+          if (count > 1) get().selectColumn(at + count - 1, { extend: true });
+        },
+
+        deleteColumns: (columnIndices) => {
+          const { data } = get();
+          if (!data) return;
+          const removing = new Set(
+            columnIndices.filter((i) => i >= 0 && i < data.headers.length)
+          );
+          if (removing.size === 0) return;
+          if (removing.size === data.headers.length) {
+            return get().notify("すべての列を削除することはできません", { tone: "error" });
+          }
+          const keep = (_: unknown, i: number) => !removing.has(i);
+          const label =
+            removing.size > 1
+              ? `${removing.size}列を削除`
+              : `「${columnName(data.headers, [...removing][0])}」列を削除`;
+          commit(
+            {
+              ...data,
+              headers: data.headers.filter(keep),
+              columnIds: data.columnIds.filter(keep),
+              rows: data.rows.map((row) => row.filter(keep)),
+            },
+            label
+          );
+          const row = Math.min(selectActiveCell(get())?.row ?? 0, data.rows.length - 1);
+          const column = Math.min(smallest(removing), data.headers.length - removing.size - 1);
+          get().selectCell(row >= 0 ? { row, column } : null);
+        },
+
+        renameColumn: (columnIndex, newName) => {
+          const { data } = get();
+          if (!data || data.headers[columnIndex] === newName) return;
+          const headers = [...data.headers];
+          headers[columnIndex] = newName;
+          commit({ ...data, headers }, `列名を「${newName}」に変更`, { quiet: true });
+        },
+
+        // ---- 変更の取り消し ----
+
+        revert: (ref) => {
+          const { data, baseline } = get();
+          if (!data || !baseline) return;
+          const next = revertChange(baseline, data, ref);
+          if (!next) return;
+          const rowId = "rowId" in ref ? ref.rowId : undefined;
+          commit(next, "変更を取り消し", {
+            target:
+              rowId !== undefined
+                ? {
+                    rowId,
+                    columnId: "columnId" in ref ? ref.columnId : next.columnIds[0],
+                  }
+                : undefined,
+            pin: rowId !== undefined ? [rowId] : [],
+          });
+          clampSelection();
+        },
+
+        revertAll: () => {
+          const { baseline } = get();
+          if (!baseline) return;
+          commit(baseline, "すべての変更を破棄");
+          clampSelection();
+        },
+
+        replaceAll: (newData, label = "データを一括変更") => {
+          const { data } = get();
+          if (!data) return;
+          commit(inheritIds(data, newData), label);
+          clampSelection();
+        },
+
+        // ---- 表示 ----
+
+        setColumnWidth: (columnIndex, width) => {
+          const { data, columnWidths } = get();
+          if (data) set({ columnWidths: { ...columnWidths, [data.columnIds[columnIndex]]: width } });
+        },
+        getColumnWidth: (columnIndex) => {
+          const { data, columnWidths } = get();
+          return (data && columnWidths[data.columnIds[columnIndex]]) || DEFAULT_COLUMN_WIDTH;
+        },
+        autoFitColumn: (columnIndex) => {
+          const { data } = get();
+          if (!data) return;
+          get().setColumnWidth(columnIndex, fitColumnWidth(data, columnIndex, 2000));
+          void get().saveViewState();
+        },
+        saveViewState: async () => {
+          const { data, columnWidths, currentFilePath } = get();
+          if (!data || !currentFilePath) return;
+          const widths: ViewState["columnWidths"] = {};
+          data.columnIds.forEach((id, i) => {
+            if (columnWidths[id]) widths[i] = columnWidths[id];
+          });
+          await tauriAPI.saveViewState(currentFilePath, { columnWidths: widths });
+        },
+        toggleWrapText: () => set((state) => ({ wrapText: !state.wrapText })),
+
+        // ---- 検索 ----
+
+        setSearchQuery: (searchQuery, options) =>
+          set((state) => ({
+            searchQuery,
+            searchOptions: { ...state.searchOptions, ...options },
+          })),
+        performSearch: () => {
+          const searchResults = runSearch();
+          set({ searchResults, currentSearchIndex: -1 });
+          goToResult(0);
+        },
+        clearSearch: () => set({ searchResults: [], currentSearchIndex: -1, searchQuery: "" }),
+        nextSearchResult: () => {
+          const { searchResults, currentSearchIndex } = get();
+          goToResult((currentSearchIndex + 1) % searchResults.length);
+        },
+        previousSearchResult: () => {
+          const { searchResults, currentSearchIndex } = get();
+          goToResult((currentSearchIndex - 1 + searchResults.length) % searchResults.length);
+        },
+        replaceCurrentResult: (replaceText) => {
+          const { searchResults, currentSearchIndex } = get();
+          const current = searchResults[currentSearchIndex];
+          if (!current) return;
+          replaceResults([current], replaceText, "1件を置換");
+          // 置換後の文字にもう一度一致することがあるので、置換した場所より後ろへ進む
+          const results = runSearch();
+          set({ searchResults: results, currentSearchIndex: -1 });
+          const next = results.findIndex(
+            (r) => r.row > current.row || (r.row === current.row && r.column > current.column)
+          );
+          goToResult(Math.max(0, next));
+        },
+        replaceAllResults: (replaceText) => {
+          // 検索後に編集されている可能性があるので、最新の内容で探し直す
+          const results = runSearch();
+          replaceResults(results, replaceText, `${results.length}件を置換`);
+          set({ searchResults: runSearch(), currentSearchIndex: -1 });
+        },
+
+        // ---- AI ----
+
+        addAiMessage: (message) => set({ aiMessages: [...get().aiMessages, message] }),
+        setAiPendingChanges: (aiPendingChanges) => set({ aiPendingChanges }),
+      };
+    },
+    { name: "csv-store" }
   )
 );
+
+/** バックエンドがシステムのクリップボードへ書く形式（改行とタブは空白に置き換わる） */
+function toClipboardText(cells: string[][]): string {
+  return cells
+    .map((row) => row.map((value) => value.replace(/[\n\r\t]/g, " ")).join("\t"))
+    .join("\n");
+}
+
+function searchPattern(query: string, options: CsvState["searchOptions"]): RegExp | null {
+  if (!query) return null;
+  const flags = options.caseSensitive ? "gu" : "giu";
+  let source = options.regex ? query : query.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+  if (options.wholeWord) source = `(?<=^|\\s)(?:${source})(?=\\s|$)`;
+  try {
+    return new RegExp(source, flags);
+  } catch {
+    return null;
+  }
+}

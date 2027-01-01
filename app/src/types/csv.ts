@@ -4,6 +4,12 @@ export interface CsvData {
   metadata: CsvMetadata;
 }
 
+/** 変更の追跡用に、行と列へ固有の ID を振ったデータ（並びは rows / headers と対応する） */
+export interface TrackedCsvData extends CsvData {
+  rowIds: number[];
+  columnIds: number[];
+}
+
 export interface CsvMetadata {
   filename: string;
   path: string;
@@ -34,13 +40,6 @@ export interface CsvSelection {
   focusColumn?: number;
 }
 
-export interface ViewportRange {
-  startRow: number;
-  endRow: number;
-  startColumn: number;
-  endColumn: number;
-}
-
 export interface FilterConfig {
   id: string;
   column: number;
@@ -51,11 +50,6 @@ export interface FilterConfig {
   value2?: string; // For 'between' and 'dateRange' operators
   dataType?: 'text' | 'number' | 'date';
   isActive: boolean;
-}
-
-export interface SortConfig {
-  column: number;
-  direction: 'asc' | 'desc';
 }
 
 export type SortDirection = 'Ascending' | 'Descending';
@@ -70,23 +64,16 @@ export interface SortState {
 }
 
 export interface HistoryAction {
-  type: 'cell_update' | 'range_update' | 'paste' | 'delete' | 'cut' |
-        'add_row' | 'delete_row' | 'delete_rows' | 'insert_rows' | 'duplicate_row' |
-        'add_column' | 'delete_column' | 'delete_columns' | 'insert_columns' | 'rename_column' |
-        'replace_all' | 'replace_current';
-  data: {
-    beforeData: CsvData;
-    afterData: CsvData;
-    selection?: CsvCell | CsvSelection;
-    description?: string;
-  };
-  /** 履歴パネル表示用の人間可読ラベル（addToHistory で自動付与） */
-  label?: string;
+  /** 履歴パネルや通知に表示する説明 */
+  label: string;
+  before: TrackedCsvData;
+  after: TrackedCsvData;
+  /** 元に戻す・やり直しのあとに選択するセル */
+  target?: { rowId: number; columnId: number };
   timestamp: number;
 }
 
 export interface ViewState {
+  /** 列の位置 → 幅 */
   columnWidths: Record<number, number>;
-  viewportRange?: ViewportRange;
-  defaultColumnWidth?: number;
 }

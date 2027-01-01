@@ -70,15 +70,15 @@ export const ChatMessageComponent = memo(function ChatMessageComponent({ message
                 className="text-xs"
               >
                 {isError && <XCircle className="w-3 h-3 mr-1" />}
-                {isAnalysis && 'Analysis'}
-                {isTransformation && 'Transformation'}
+                {isAnalysis && '分析'}
+                {isTransformation && '変換'}
                 {isProgress && (
                   <>
                     <Loader2 className="w-3 h-3 mr-1 animate-spin" />
-                    Processing
+                    処理中
                   </>
                 )}
-                {isError && 'Error'}
+                {isError && 'エラー'}
               </Badge>
             </div>
           )}
@@ -147,7 +147,7 @@ export const ChatMessageComponent = memo(function ChatMessageComponent({ message
           {isTransformation && message.metadata?.data?.preview && (
             <div className="mt-3 space-y-2">
               <div className="text-xs font-semibold">
-                Preview (showing first {message.metadata.data.preview?.length || 0} changes):
+                変更の例（先頭{message.metadata.data.preview?.length || 0}件）:
               </div>
               <div className="space-y-1 max-h-48 overflow-y-auto">
                 {message.metadata.data.preview?.slice(0, 10).map((change: any, idx: number) => (

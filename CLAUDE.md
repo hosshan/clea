@@ -30,7 +30,10 @@ pnpm tauri build    # Build release version of the app
 
 ### Testing
 ```bash
-cd app/src-tauri
+cd app
+pnpm test           # Run frontend unit tests (Vitest)
+
+cd src-tauri
 cargo test          # Run Rust backend tests
 cargo clippy        # Run Rust linter
 cargo fmt           # Format Rust code
@@ -43,6 +46,9 @@ cargo fmt           # Format Rust code
   - `/src` - React frontend source (TypeScript)
   - `/src-tauri` - Rust backend source (Tauri)
     - `/src/main.rs` - Entry point for Tauri application
+    - `/src/launcher.rs` - Global shortcut, menu bar item, launch at login, hide/quit on close
+    - `/src/window.rs` - Opening files into windows (arguments, second launch, Finder)
+    - `/capabilities/default.json` - Permissions granted to the frontend
     - `/Cargo.toml` - Rust dependencies
     - `/tauri.conf.json` - Tauri configuration
   - `/dist` - Frontend build output
@@ -59,10 +65,13 @@ cargo fmt           # Format Rust code
 1. **IPC Communication**: Frontend communicates with Rust backend via Tauri's command system
 2. **Streaming Processing**: Large CSV files are processed in chunks to maintain performance
 3. **Virtual Scrolling**: UI renders only visible rows for efficient memory usage
-4. **Metadata Sidecar**: CSV metadata stored in `.csvmeta` files alongside CSV files
+4. **Change Tracking**: Every row and column has an ID; `app/src/lib/changes.ts` compares the current data with the last saved data to show what changed. Edit data only through the store (`app/src/store/csvStore.ts`) so IDs, undo and change marks stay correct
+5. **View vs. Source Rows**: While a filter is on, the row indices in the grid differ from those in the data. Store actions take view indices unless their name says `Source`
+6. **Keyboard Input**: The grid keeps one hidden textarea focused so that Japanese IME input starts with the first key. Return focus with `focusGrid()` after closing menus and dialogs
+7. **Metadata Sidecar**: CSV metadata stored in `.csvmeta` files alongside CSV files
 
 ### Technology Stack
-- **Backend**: Rust with Tauri v1, using `csv`, `polars`, and `candle` crates
+- **Backend**: Rust with Tauri v2, using `csv`, `polars`, and `candle` crates
 - **Frontend**: React 19 with TypeScript, Vite bundler
 - **UI Components**: shadcn/ui (built on Radix UI primitives), TanStack Virtual for virtualization
 - **Styling**: Tailwind CSS with design system tokens
@@ -85,8 +94,9 @@ cargo fmt           # Format Rust code
 ## Tauri Configuration Notes
 
 - **CSP**: Currently disabled (`null`) in development
-- **Allowed APIs**: Only `shell.open` is enabled for security
+- **Allowed APIs**: Listed in `app/src-tauri/capabilities/default.json` (open/save dialogs and window title). The frontend cannot access the file system or clipboard directly; add a Rust command instead
 - **Dev Server**: Runs on `http://localhost:1420`
+- **Residency**: While the global shortcut is on (default `Control+Option+C`), closing the window hides it and Clea stays in the menu bar. Settings are in `~/Library/Application Support/clea/launch.json`
 - **Bundle ID**: `io.hosshan.clea`
 
 ## Rust Development Guidelines

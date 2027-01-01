@@ -1,1724 +1,741 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useCsvStore } from "../../store/csvStore";
-import { cn } from "../../lib/utils";
-import { ColumnMenu } from "../ColumnMenu";
-import { RowMenu } from "../RowMenu";
-import { CellContextMenu, type CellMenuState } from "../CellContextMenu";
-import { HeaderContextMenu, type HeaderMenuState } from "../HeaderContextMenu";
-import { ColumnResizeHandle } from "./ColumnResizeHandle";
-import { DragHandle } from "./DragHandle";
-import { DropZoneIndicator } from "./DropZoneIndicator";
-import { FilterBar } from "../filtering/FilterBar";
-import { useDragAndDrop } from "../../hooks/useDragAndDrop";
-import { Button } from "../ui/Button";
-import { Input } from "../ui/input";
 import { Plus } from "lucide-react";
-import styles from "./CsvTable.module.css";
+import { cn } from "@/lib/utils";
+import { focusGrid } from "@/lib/focus";
+import { cellAddress, columnName, MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH } from "@/lib/grid";
+import type { CsvSelection } from "../../types/csv";
+import {
+  selectActiveCell,
+  selectBounds,
+  selectChanges,
+  useCsvStore,
+} from "../../store/csvStore";
+import { Button } from "../ui/Button";
+import { CellEditor, isEditSurface, type Rect } from "./CellEditor";
+import { GridMenu, type MenuTarget } from "./GridMenu";
+import { GridRow, ROW_HEIGHT } from "./GridRow";
+import { HeaderCell } from "./HeaderCell";
+import { forgetTabStart, moveBy, moveByTab, moveTo } from "./navigation";
+
+const HEADER_HEIGHT = 42;
+const FOOTER_HEIGHT = 40;
+const ADD_COLUMN_WIDTH = 44;
+/** これより短い動きはドラッグではなくクリックとみなす */
+const DRAG_THRESHOLD = 4;
+
+type Bounds = Pick<CsvSelection, "startRow" | "startColumn" | "endRow" | "endColumn">;
+
+interface Hit {
+  row: number;
+  column: number;
+  /** ポインタに一番近い境目。並べ替えの挿入先に使う */
+  rowEdge: number;
+  columnEdge: number;
+  x: number;
+  y: number;
+}
+
+function range(start: number, end: number): number[] {
+  return Array.from({ length: end - start + 1 }, (_, i) => start + i);
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(value, max));
+}
+
+/** 表示領域の外に出た距離に応じた自動スクロールの量 */
+function overshoot(position: number, start: number, end: number): number {
+  const distance = position < start ? position - start : position > end ? position - end : 0;
+  return clamp(distance, -60, 60);
+}
 
 export function CsvTable() {
-  const {
-    data,
-    filters,
-    selectedCell,
-    selectedRange,
-    editingCell,
-    selectCell,
-    selectRange,
-    selectRow,
-    selectColumn,
-    selectAll,
-    extendSelection,
-    startEditing,
-    stopEditing,
-    updateCell,
-    copySelection,
-    cutSelection,
-    paste,
-    deleteSelection,
-    fillDown,
-    fillFromHandle,
-    undo,
-    redo,
-    canUndo,
-    canRedo,
-    addRow,
-    insertRows,
-    deleteRow,
-    deleteRows,
-    deleteSelectedRows,
-    duplicateRow,
-    addColumn,
-    insertColumns,
-    deleteColumn,
-    deleteColumns,
-    deleteSelectedColumns,
-    renameColumn,
-    clipboard,
-    setColumnWidth,
-    getColumnWidth,
-    columnWidths,
-    moveRow,
-    moveColumn,
-    addFilter,
-    updateFilter,
-    removeFilter,
-    clearFilters,
-    getFilteredData,
-    searchResults,
-    currentSearchIndex,
-    setScrollToCell,
-    wrapText,
-  } = useCsvStore();
+  const view = useCsvStore((s) => s.getFilteredData());
+  const rowMap = useCsvStore((s) => s.getVisibleRowMap());
+  const changes = useCsvStore(selectChanges);
+  const columnWidths = useCsvStore((s) => s.columnWidths);
+  const wrap = useCsvStore((s) => s.wrapText);
+  const currentSort = useCsvStore((s) => s.currentSort);
+  const selectedCell = useCsvStore((s) => s.selectedCell);
+  const selectedRange = useCsvStore((s) => s.selectedRange);
+  const editingCell = useCsvStore((s) => s.editingCell);
+  const searchResults = useCsvStore((s) => s.searchResults);
+  const currentMatch = useCsvStore((s) => s.searchResults[s.currentSearchIndex]);
+  const currentFilePath = useCsvStore((s) => s.currentFilePath);
+  const store = useCsvStore.getState();
 
-  const [editValue, setEditValue] = useState("");
-  const [editingHeaderColumn, setEditingHeaderColumn] = useState<number | null>(
-    null
-  );
-  const [headerEditValue, setHeaderEditValue] = useState("");
-  const headerInputRef = useRef<HTMLInputElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [menu, setMenu] = useState<MenuTarget | null>(null);
+  const [renaming, setRenaming] = useState<number | null>(null);
+  const [fillTarget, setFillTarget] = useState<Bounds | null>(null);
+  const [drop, setDrop] = useState<{ axis: "row" | "column"; index: number } | null>(null);
 
-  // データセルの右クリックメニュー状態
-  const [cellMenu, setCellMenu] = useState<CellMenuState | null>(null);
-  // 列ヘッダーの右クリックメニュー状態
-  const [headerMenu, setHeaderMenu] = useState<HeaderMenuState | null>(null);
-  // type-to-edit: 印字文字で編集開始する際の初期値をレイアウト効果に伝えるためのref
-  const pendingInitialEdit = useRef<string | null>(null);
-  // フィルハンドルのドラッグ状態
-  const [isFilling, setIsFilling] = useState(false);
-  const fillOriginRef = useRef<{
-    r1: number;
-    c1: number;
-    r2: number;
-    c2: number;
-  } | null>(null);
+  const rows = view?.rows ?? [];
+  const headers = view?.headers ?? [];
+  const columnIds = view?.columnIds ?? [];
+  const rowIds = view?.rowIds ?? [];
+  const lastLabel = rowMap ? (rowMap[rowMap.length - 1] ?? 0) + 1 : rows.length;
+  const gutterWidth = Math.max(48, String(lastLabel).length * 8 + 24);
 
-  const parentRef = useRef<HTMLDivElement>(null);
-  const headerRef = useRef<HTMLDivElement>(null);
-
-  // Use filtered data for display
-  const displayData = getFilteredData() || data;
-  // 選択・編集・ナビゲーションが扱う行番号は「表示上の位置」なので、
-  // セルの値や行数の参照は必ずフィルター適用後のこちらを使う
-  const displayRows = displayData?.rows ?? [];
-
-  // Drag and drop functionality
-  const { dragState, handlers } = useDragAndDrop({
-    onMove: (fromIndex: number, toIndex: number, type: "row" | "column") => {
-      if (type === "row") {
-        moveRow(fromIndex, toIndex);
-      } else {
-        moveColumn(fromIndex, toIndex);
-      }
-    },
-  });
-
-  // Virtual scrolling for rows with performance optimizations
+  // 折り返し表示では行ごとに高さが違うので、測った高さを行に紐づけて覚える
+  const rowKey = useCallback((index: number) => (wrap ? rowIds[index] : index), [wrap, rowIds]);
   const rowVirtualizer = useVirtualizer({
-    count: displayData?.rows.length || 0,
-    getScrollElement: () => parentRef.current,
-    estimateSize: () => (wrapText ? 80 : 35),
-    overscan: 15, // Increased overscan for smoother scrolling
-    measureElement:
-      typeof window !== "undefined" &&
-      navigator.userAgent.indexOf("Firefox") === -1
-        ? (element) => element?.getBoundingClientRect().height
-        : undefined,
+    count: rows.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => ROW_HEIGHT,
+    getItemKey: rowKey,
+    overscan: 12,
+    paddingStart: HEADER_HEIGHT,
+    paddingEnd: FOOTER_HEIGHT,
+    scrollPaddingStart: HEADER_HEIGHT,
+    scrollPaddingEnd: 4,
   });
-
-  // Recalculate row heights when wrap mode toggles
-  React.useEffect(() => {
-    if (rowVirtualizer) {
-      rowVirtualizer.measure();
-    }
+  // 列幅を依存に含め、幅が変わったら位置を計算し直させる
+  const columnKey = useCallback(
+    (index: number) => columnIds[index],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [wrapText]);
-
-  // Virtual scrolling for columns with performance optimizations
+    [columnIds, columnWidths]
+  );
   const columnVirtualizer = useVirtualizer({
-    count: displayData?.headers.length || 0,
-    getScrollElement: () => parentRef.current,
-    estimateSize: (index) => getColumnWidth(index),
-    overscan: 8, // Increased overscan for horizontal scrolling
     horizontal: true,
-    measureElement:
-      typeof window !== "undefined" &&
-      navigator.userAgent.indexOf("Firefox") === -1
-        ? (element) => element?.getBoundingClientRect().width
-        : undefined,
+    count: headers.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: store.getColumnWidth,
+    getItemKey: columnKey,
+    overscan: 3,
+    paddingStart: gutterWidth,
+    paddingEnd: ADD_COLUMN_WIDTH,
+    scrollPaddingStart: gutterWidth,
+    scrollPaddingEnd: 4,
   });
 
-  // Force column virtualizer to recalculate when column widths change
-  React.useEffect(() => {
-    // Simple approach: just trigger measure when widths change
-    if (columnVirtualizer) {
-      columnVirtualizer.measure();
-    }
-  }, [columnWidths, columnVirtualizer]);
-
-  // Sync horizontal scroll between header and content
-  useEffect(() => {
-    const scrollElement = parentRef.current;
-    const headerElement = headerRef.current;
-
-    if (!scrollElement || !headerElement) return;
-
-    const handleScroll = () => {
-      if (headerElement) {
-        headerElement.scrollLeft = scrollElement.scrollLeft;
-      }
-    };
-
-    scrollElement.addEventListener("scroll", handleScroll);
-
-    return () => {
-      scrollElement.removeEventListener("scroll", handleScroll);
-    };
-  }, []);
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const virtualColumns = columnVirtualizer.getVirtualItems();
+  const totalWidth = columnVirtualizer.getTotalSize();
+  const totalHeight = rowVirtualizer.getTotalSize();
+  const rowPositions = rowVirtualizer.measurementsCache;
+  const columnPositions = columnVirtualizer.measurementsCache;
 
   useLayoutEffect(() => {
-    if (editingCell && data) {
-      // type-to-edit で編集開始した場合は、タイプした文字を初期値にする（既存内容を置換）
-      if (pendingInitialEdit.current !== null) {
-        setEditValue(pendingInitialEdit.current);
-        pendingInitialEdit.current = null;
-      } else {
-        const cellValue =
-          displayRows[editingCell.row]?.[editingCell.column] || "";
-        setEditValue(cellValue);
-      }
-    }
-  }, [editingCell, data]);
+    rowVirtualizer.measure();
+    // 折り返しを切り替えたときだけ測り直す
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wrap]);
 
-  // Focus and select text when header editing starts
+  // ---- 選択範囲の位置 ----
+
+  const selection = useMemo(
+    () => ({ selectedCell, selectedRange }),
+    [selectedCell, selectedRange]
+  );
+  const bounds = selectBounds(selection);
+  const active = selectActiveCell(selection);
+
+  const boxOf = (b: Bounds | null): Rect | null => {
+    if (!b || rows.length === 0 || headers.length === 0) return null;
+    const top = rowPositions[b.startRow];
+    const bottom = rowPositions[Math.min(b.endRow, rows.length - 1)];
+    const left = columnPositions[b.startColumn];
+    const right = columnPositions[Math.min(b.endColumn, headers.length - 1)];
+    if (!top || !bottom || !left || !right) return null;
+    return {
+      left: left.start,
+      top: top.start,
+      width: right.end - left.start,
+      height: bottom.end - top.start,
+    };
+  };
+  const selectionBox = boxOf(bounds);
+  const cellBox = (cell: { row: number; column: number } | null) =>
+    boxOf(
+      cell && {
+        startRow: cell.row,
+        endRow: cell.row,
+        startColumn: cell.column,
+        endColumn: cell.column,
+      }
+    );
+  const activeBox = cellBox(editingCell ?? active);
+  const fillBox = boxOf(fillTarget);
+
+  const rowSelection = (index: number) =>
+    !bounds || index < bounds.startRow || index > bounds.endRow
+      ? "none"
+      : selectedRange?.type === "row"
+        ? "all"
+        : "part";
+  const columnSelection = (index: number) =>
+    !bounds || index < bounds.startColumn || index > bounds.endColumn
+      ? "none"
+      : selectedRange?.type === "column"
+        ? "all"
+        : "part";
+
+  const matchesByRow = useMemo(() => {
+    const map = new Map<number, Set<number>>();
+    for (const { row, column } of searchResults) {
+      const columns = map.get(row);
+      if (columns) columns.add(column);
+      else map.set(row, new Set([column]));
+    }
+    return map;
+  }, [searchResults]);
+
+  // ---- スクロールとフォーカス ----
+
+  // 選択が動いたら、動いた側の端が見える位置までスクロールする
   useEffect(() => {
-    if (editingHeaderColumn !== null && headerInputRef.current) {
-      headerInputRef.current.focus();
-      headerInputRef.current.select();
-    }
-  }, [editingHeaderColumn]);
+    const target = selectedCell ?? {
+      row: selectedRange?.focusRow ?? 0,
+      column: selectedRange?.focusColumn ?? 0,
+    };
+    const type = selectedCell ? "cell" : selectedRange?.type;
+    if (!type) return;
+    const isEverything =
+      type === "range" &&
+      selectedRange?.focusRow === selectedRange?.anchorRow &&
+      selectedRange?.focusColumn === selectedRange?.anchorColumn;
+    if (isEverything) return;
+    if (type !== "column") rowVirtualizer.scrollToIndex(target.row);
+    if (type !== "row") columnVirtualizer.scrollToIndex(target.column);
+  }, [selectedCell, selectedRange, rowVirtualizer, columnVirtualizer]);
 
-  // フィルハンドルのドラッグ処理（マウス移動でプレビュー、離すとフィル実行）
+  // ファイルを開いたら先頭を表示し、すぐにキー操作できるようにする
   useEffect(() => {
-    if (!isFilling) return;
+    scrollRef.current?.scrollTo(0, 0);
+    focusGrid();
+  }, [currentFilePath]);
 
-    const onMove = (e: MouseEvent) => {
-      const origin = fillOriginRef.current;
-      if (!origin || !data) return;
-      const el = document.elementFromPoint(
-        e.clientX,
-        e.clientY
-      ) as HTMLElement | null;
-      const cellEl = el?.closest("[data-row-index]") as HTMLElement | null;
-      if (!cellEl) return;
-      const tr = parseInt(cellEl.dataset.rowIndex ?? "", 10);
-      const tc = parseInt(cellEl.dataset.columnIndex ?? "", 10);
-      if (Number.isNaN(tr) || Number.isNaN(tc)) return;
-
-      // 起点の右下からの伸び量が大きい軸方向にプレビューを拡張
-      const dRow = Math.max(0, tr - origin.r2);
-      const dCol = Math.max(0, tc - origin.c2);
-      let endRow = origin.r2;
-      let endColumn = origin.c2;
-      if (dRow >= dCol) {
-        endRow = Math.max(origin.r2, tr);
-      } else {
-        endColumn = Math.max(origin.c2, tc);
-      }
-
-      selectRange({
-        startRow: origin.r1,
-        startColumn: origin.c1,
-        endRow,
-        endColumn,
-        type: "range",
-        anchorRow: origin.r1,
-        anchorColumn: origin.c1,
-        focusRow: endRow,
-        focusColumn: endColumn,
-      });
-    };
-
-    const onUp = () => {
-      const origin = fillOriginRef.current;
-      fillOriginRef.current = null;
-      setIsFilling(false);
-      if (!origin) return;
-      const sel = useCsvStore.getState().selectedRange;
-      if (!sel) return;
-      // 伸びた軸方向に系列を考慮してフィル（元ブロックは保持）
-      if (sel.endRow > origin.r2 || sel.endColumn > origin.c2) {
-        fillFromHandle(origin, {
-          startRow: sel.startRow,
-          startColumn: sel.startColumn,
-          endRow: sel.endRow,
-          endColumn: sel.endColumn,
-        });
-      }
-    };
-
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
-    return () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-  }, [isFilling, data, selectRange, fillFromHandle]);
-
-  // Register scroll callback for search navigation
+  // ボタンなどを押してフォーカスがどこにもなくなったら、表に戻す
   useEffect(() => {
-    const scrollCallback = (row: number, column: number) => {
-      // Scroll to row - ensure it's fully visible
-      requestAnimationFrame(() => {
-        const virtualItems = rowVirtualizer.getVirtualItems();
-        const virtualItem = virtualItems.find(
-          (item) => item.index === row
-        );
-
-        if (virtualItem && parentRef.current) {
-          const scrollElement = parentRef.current;
-          const cellTop = virtualItem.start;
-          const cellBottom = virtualItem.end;
-          const scrollTop = scrollElement.scrollTop;
-          const scrollHeight = scrollElement.clientHeight;
-          const statisticsBarHeight = 40;
-          const margin = 10;
-          const availableHeight = scrollHeight - statisticsBarHeight - margin;
-          const visibleTop = scrollTop;
-          const visibleBottom = scrollTop + availableHeight;
-
-          if (cellBottom > visibleBottom) {
-            const offset = cellBottom - visibleBottom + margin;
-            scrollElement.scrollTop = scrollTop + offset;
-          } else if (cellTop < visibleTop) {
-            scrollElement.scrollTop = cellTop - margin;
-          }
-        } else {
-          rowVirtualizer.scrollToIndex(row, {
-            align: "center",
-            behavior: "smooth",
-          });
-        }
-
-        // Scroll to column - ensure it's fully visible
-        const columnVirtualItems = columnVirtualizer.getVirtualItems();
-        const columnVirtualItem = columnVirtualItems.find(
-          (item) => item.index === column
-        );
-
-        if (columnVirtualItem && parentRef.current) {
-          const scrollElement = parentRef.current;
-          const cellLeft = columnVirtualItem.start;
-          const cellRight = columnVirtualItem.end;
-          const scrollLeft = scrollElement.scrollLeft;
-          const scrollWidth = scrollElement.clientWidth;
-          const margin = 10;
-          const visibleLeft = scrollLeft + margin;
-          const visibleRight = scrollLeft + scrollWidth - margin;
-
-          if (cellRight > visibleRight) {
-            const offset = cellRight - visibleRight + margin;
-            scrollElement.scrollLeft = scrollLeft + offset;
-          } else if (cellLeft < visibleLeft) {
-            scrollElement.scrollLeft = cellLeft - margin;
-          }
-        } else {
-          columnVirtualizer.scrollToIndex(column, {
-            align: "center",
-            behavior: "smooth",
-          });
-        }
-      });
-    };
-
-    setScrollToCell(scrollCallback);
-
-    // Cleanup: unregister callback on unmount
-    return () => {
-      setScrollToCell(null);
-    };
-  }, [rowVirtualizer, columnVirtualizer, setScrollToCell, parentRef]);
-
-  // Auto-scroll to selected cell when it changes
-  useEffect(() => {
-    if (!data || editingCell) return;
-
-    let targetRow: number | null = null;
-    let targetColumn: number | null = null;
-
-    if (selectedCell) {
-      targetRow = selectedCell.row;
-      targetColumn = selectedCell.column;
-    } else if (selectedRange) {
-      // Use focus point (current active end) if available, otherwise use end point
-      targetRow = selectedRange.focusRow ?? selectedRange.endRow;
-      targetColumn = selectedRange.focusColumn ?? selectedRange.endColumn;
-    }
-
-    if (targetRow !== null && targetColumn !== null) {
-      // Use double requestAnimationFrame to ensure DOM is fully updated
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          if (!parentRef.current) return;
-
-          // Find the cell element using data attributes
-          const cellElement = parentRef.current.querySelector(
-            `[data-row-index="${targetRow}"][data-column-index="${targetColumn}"]`
-          ) as HTMLElement;
-
-          if (cellElement) {
-            const scrollElement = parentRef.current;
-            const cellRect = cellElement.getBoundingClientRect();
-            const scrollRect = scrollElement.getBoundingClientRect();
-            const statisticsBarHeight = 40;
-            const margin = 20; // Increased margin for better visibility
-
-            // Check row visibility
-            const cellTop = cellRect.top - scrollRect.top + scrollElement.scrollTop;
-            const cellBottom = cellTop + cellRect.height;
-            const visibleTop = scrollElement.scrollTop;
-            const visibleBottom = scrollElement.scrollTop + scrollElement.clientHeight - statisticsBarHeight - margin;
-
-            if (cellBottom > visibleBottom) {
-              // Cell is cut off at bottom
-              const offset = cellBottom - visibleBottom + margin;
-              scrollElement.scrollTop = scrollElement.scrollTop + offset;
-            } else if (cellTop < visibleTop) {
-              // Cell is cut off at top
-              scrollElement.scrollTop = cellTop - margin;
-            }
-
-            // Check column visibility
-            const cellLeft = cellRect.left - scrollRect.left + scrollElement.scrollLeft;
-            const cellRight = cellLeft + cellRect.width;
-            const visibleLeft = scrollElement.scrollLeft + margin;
-            const visibleRight = scrollElement.scrollLeft + scrollElement.clientWidth - margin;
-
-            if (cellRight > visibleRight) {
-              // Column is cut off at right
-              const offset = cellRight - visibleRight + margin;
-              scrollElement.scrollLeft = scrollElement.scrollLeft + offset;
-            } else if (cellLeft < visibleLeft) {
-              // Column is cut off at left
-              scrollElement.scrollLeft = cellLeft - margin;
-            }
-          } else {
-            // Cell is not rendered yet, use virtualizer to scroll
-            if (
-              targetRow >= 0 &&
-              targetRow < displayRows.length
-            ) {
-              rowVirtualizer.scrollToIndex(targetRow, {
-                align: "center",
-                behavior: "smooth",
-              });
-            }
-            if (
-              targetColumn >= 0 &&
-              targetColumn < (data?.headers.length || 0)
-            ) {
-              columnVirtualizer.scrollToIndex(targetColumn, {
-                align: "center",
-                behavior: "smooth",
-              });
-            }
-          }
-        });
-      });
-    }
-  }, [selectedCell, selectedRange, data, editingCell, rowVirtualizer, columnVirtualizer]);
-
-  const handleCellClick = (
-    row: number,
-    column: number,
-    event?: React.MouseEvent
-  ) => {
-    if (!data) return;
-
-    const cell = { row, column, value: displayRows[row]?.[column] || "" };
-
-    // Handle shift+click for range selection
-    if (event?.shiftKey) {
-      extendSelection(cell);
-    } else {
-      selectCell(cell);
-    }
-
-    // Return focus to parent element to prevent blue focus outline
-    setTimeout(() => {
-      parentRef.current?.focus();
-    }, 0);
-  };
-
-  const handleCellMouseDown = (e: React.MouseEvent) => {
-    // Prevent default focus behavior on cell click
-    // This prevents the blue focus outline from appearing
-    // We don't preventDefault() here to ensure onClick still fires
-    // Instead, we'll return focus to parent in handleCellClick
-    if (e.button === 0) {
-      // Keep focus on parent element to avoid blue outline on cells
-      if (parentRef.current && document.activeElement !== parentRef.current) {
-        parentRef.current.focus();
-      }
-    }
-  };
-
-  const handleRowHeaderClick = (rowIndex: number, event?: React.MouseEvent) => {
-    event?.preventDefault();
-    event?.stopPropagation();
-    // Shift+クリックでアンカーから連続する複数行を選択
-    selectRow(rowIndex, { extend: event?.shiftKey });
-  };
-
-  const handleColumnHeaderClick = (
-    columnIndex: number,
-    event?: React.MouseEvent
-  ) => {
-    event?.preventDefault();
-    event?.stopPropagation();
-    // Shift+クリックでアンカーから連続する複数列を選択
-    selectColumn(columnIndex, { extend: event?.shiftKey });
-  };
-
-  // 指定行が現在の行選択に含まれるか、および選択行数を返す
-  const rowSelectionInfo = (rowIndex: number) => {
-    const inSelection =
-      selectedRange?.type === "row" &&
-      selectedRange.startRow <= rowIndex &&
-      selectedRange.endRow >= rowIndex;
-    const count =
-      inSelection && selectedRange
-        ? selectedRange.endRow - selectedRange.startRow + 1
-        : 1;
-    return { inSelection, count };
-  };
-
-  // 指定列が現在の列選択に含まれるか、および選択列数を返す
-  const columnSelectionInfo = (columnIndex: number) => {
-    const inSelection =
-      selectedRange?.type === "column" &&
-      selectedRange.startColumn <= columnIndex &&
-      selectedRange.endColumn >= columnIndex;
-    const count =
-      inSelection && selectedRange
-        ? selectedRange.endColumn - selectedRange.startColumn + 1
-        : 1;
-    return { inSelection, count };
-  };
-
-  // PageUp/PageDown の1ページ分の行数を可視領域から概算
-  const getPageSize = () => {
-    const viewportHeight = parentRef.current?.clientHeight ?? 700;
-    const rowHeight = wrapText ? 80 : 35;
-    return Math.max(1, Math.floor(viewportHeight / rowHeight) - 1);
-  };
-
-  // 指定セルがフィルハンドルを表示すべき位置（現在の選択の右下）か
-  const isFillHandleCell = (row: number, column: number) => {
-    if (editingCell) return false;
-    if (selectedCell) {
-      return selectedCell.row === row && selectedCell.column === column;
-    }
-    if (selectedRange?.type === "range") {
-      return selectedRange.endRow === row && selectedRange.endColumn === column;
-    }
-    return false;
-  };
-
-  // フィルハンドルのドラッグ開始
-  const startFill = (e: React.MouseEvent) => {
-    if (!data) return;
-    e.preventDefault();
-    e.stopPropagation();
-    let bounds: { r1: number; c1: number; r2: number; c2: number } | null = null;
-    if (selectedCell) {
-      bounds = {
-        r1: selectedCell.row,
-        c1: selectedCell.column,
-        r2: selectedCell.row,
-        c2: selectedCell.column,
-      };
-    } else if (selectedRange?.type === "range") {
-      bounds = {
-        r1: selectedRange.startRow,
-        c1: selectedRange.startColumn,
-        r2: selectedRange.endRow,
-        c2: selectedRange.endColumn,
-      };
-    }
-    if (!bounds) return;
-    fillOriginRef.current = bounds;
-    setIsFilling(true);
-  };
-
-  const handleCellDoubleClick = (row: number, column: number) => {
-    if (!data) return;
-
-    const cell = { row, column, value: displayRows[row]?.[column] || "" };
-    startEditing(cell);
-  };
-
-  // 指定セルが現在の選択に含まれるか
-  const isCellInSelection = (row: number, column: number) => {
-    if (selectedCell) {
-      return selectedCell.row === row && selectedCell.column === column;
-    }
-    if (selectedRange) {
-      return (
-        row >= selectedRange.startRow &&
-        row <= selectedRange.endRow &&
-        column >= selectedRange.startColumn &&
-        column <= selectedRange.endColumn
-      );
-    }
-    return false;
-  };
-
-  const handleCellContextMenu = (
-    row: number,
-    column: number,
-    event: React.MouseEvent
-  ) => {
-    if (!data) return;
-    event.preventDefault();
-    // 右クリックしたセルが選択外なら、そのセルを単独選択（Excel挙動）
-    if (!isCellInSelection(row, column)) {
-      selectCell({ row, column, value: displayRows[row]?.[column] || "" });
-    }
-    setCellMenu({ x: event.clientX, y: event.clientY, row, column });
-  };
-
-  const handleHeaderContextMenu = (
-    columnIndex: number,
-    event: React.MouseEvent
-  ) => {
-    if (!data) return;
-    event.preventDefault();
-    event.stopPropagation();
-    // 右クリックした列が選択外なら、その列を単独選択
-    const isInSelection =
-      selectedRange?.type === "column" &&
-      selectedRange.startColumn <= columnIndex &&
-      selectedRange.endColumn >= columnIndex;
-    if (!isInSelection) {
-      selectColumn(columnIndex);
-    }
-    setHeaderMenu({ x: event.clientX, y: event.clientY, columnIndex });
-  };
-
-  // セルメニューの挿入/削除対象（選択範囲内なら範囲全体、そうでなければ単一セルの行/列）
-  const computeMenuTargets = () => {
-    if (!cellMenu) return { rows: [] as number[], columns: [] as number[] };
-    const within =
-      !!selectedRange &&
-      cellMenu.row >= selectedRange.startRow &&
-      cellMenu.row <= selectedRange.endRow &&
-      cellMenu.column >= selectedRange.startColumn &&
-      cellMenu.column <= selectedRange.endColumn;
-    const rows: number[] = [];
-    const columns: number[] = [];
-    if (within && selectedRange) {
-      for (let r = selectedRange.startRow; r <= selectedRange.endRow; r++)
-        rows.push(r);
-      for (let c = selectedRange.startColumn; c <= selectedRange.endColumn; c++)
-        columns.push(c);
-    } else {
-      rows.push(cellMenu.row);
-      columns.push(cellMenu.column);
-    }
-    return { rows, columns };
-  };
-
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (!data || editingCell) return;
-
-    // Handle Ctrl+A for select all
-    if ((e.ctrlKey || e.metaKey) && e.key === "a") {
-      e.preventDefault();
-      selectAll();
-      return;
-    }
-
-    // Handle clipboard and history operations
-    if (e.ctrlKey || e.metaKey) {
-      switch (e.key) {
-        // Cmd/Ctrl + - : 選択中の行/列をまとめて削除（確認なし・Undo可能）
-        case "-":
-        case "Minus":
-          if (selectedRange?.type === "row") {
-            e.preventDefault();
-            deleteSelectedRows();
-            return;
-          }
-          if (selectedRange?.type === "column") {
-            e.preventDefault();
-            deleteSelectedColumns();
-            return;
-          }
-          break;
-        case "c":
-          e.preventDefault();
-          copySelection().catch((error) => {
-            console.error("Failed to copy selection:", error);
-          });
-          return;
-        case "x":
-          e.preventDefault();
-          cutSelection();
-          return;
-        case "v":
-          e.preventDefault();
-          paste();
-          return;
-        case "d":
-          // Cmd/Ctrl + D : 下方向フィル
-          e.preventDefault();
-          fillDown();
-          return;
-        case "z":
-          e.preventDefault();
-          if (e.shiftKey) {
-            // Cmd+Shift+Z for Redo
-            if (canRedo()) {
-              redo();
-            }
-          } else {
-            // Cmd+Z for Undo
-            if (canUndo()) {
-              undo();
-            }
-          }
-          return;
-        case "i":
-          // Cmd/Ctrl+Shift+I for inserting a new row (I = Insert)
-          if (e.shiftKey) {
-            e.preventDefault();
-            if (data) {
-              // If cursor exists, add row below the cursor
-              // Otherwise, add row at the end of the file
-              const targetRowIndex =
-                selectedCell !== null
-                  ? selectedCell.row
-                  : displayRows.length > 0
-                  ? displayRows.length - 1
-                  : undefined;
-
-              // Calculate the new row index before adding
-              // For 'below' position: newRowIndex = targetRowIndex + 1
-              // For undefined (end): newRowIndex = displayRows.length
-              const newRowIndex =
-                selectedCell !== null ? selectedCell.row + 1 : displayRows.length;
-
-              addRow("below", targetRowIndex);
-
-              // Focus first cell of new row
-              setTimeout(() => {
-                // Get updated data from store to verify
-                const updatedData = useCsvStore.getState().data;
-                if (updatedData && updatedData.headers.length > 0) {
-                  // Use the calculated newRowIndex (it should match the inserted row)
-                  const firstCell = {
-                    row: newRowIndex,
-                    column: selectedCell !== null ? selectedCell.column : 0,
-                    value: "",
-                  };
-                  selectCell(firstCell);
-                  startEditing(firstCell);
-                }
-              }, 100);
-            }
-            return;
-          }
-          break;
-      }
-    }
-
-    // If no cell is selected and no range is selected, don't handle navigation
-    if (!selectedCell && !selectedRange) return;
-
-    // Use current selection or focus point of range for navigation
-    let row: number, column: number;
-    if (selectedCell) {
-      row = selectedCell.row;
-      column = selectedCell.column;
-    } else if (selectedRange) {
-      // Use focus point (current active end) if available, otherwise use start point
-      row = selectedRange.focusRow ?? selectedRange.endRow;
-      column = selectedRange.focusColumn ?? selectedRange.endColumn;
-    } else {
-      return; // Should not reach here due to check above
-    }
-
-    let newRow = row;
-    let newColumn = column;
-
-    // Type-to-edit: 印字可能文字で編集を開始し、その文字で内容を置き換える（Excel/Sheets挙動）
-    if (e.key.length === 1 && !e.altKey && !e.ctrlKey && !e.metaKey) {
-      let editRow = row;
-      let editColumn = column;
-      // 行/列選択時はアクティブセルを先頭側に寄せる
-      if (selectedRange?.type === "row") {
-        editColumn = selectedRange.startColumn;
-      } else if (selectedRange?.type === "column") {
-        editRow = selectedRange.startRow;
-      }
-      const cell = {
-        row: editRow,
-        column: editColumn,
-        value: displayRows[editRow]?.[editColumn] || "",
-      };
-      e.preventDefault();
-      pendingInitialEdit.current = e.key;
-      selectCell(cell);
-      startEditing(cell);
-      return;
-    }
-
-    // Handle shift+arrow keys for range selection
-    if (e.shiftKey) {
-      let extendToCell: { row: number; column: number; value: string } | null =
-        null;
-
-      switch (e.key) {
-        case "ArrowUp":
-          e.preventDefault();
-          extendToCell = {
-            row: Math.max(0, row - 1),
-            column,
-            value: displayRows[Math.max(0, row - 1)]?.[column] || "",
-          };
-          break;
-        case "ArrowDown":
-          e.preventDefault();
-          extendToCell = {
-            row: Math.min(displayRows.length - 1, row + 1),
-            column,
-            value:
-              displayRows[Math.min(displayRows.length - 1, row + 1)]?.[column] ||
-              "",
-          };
-          break;
-        case "ArrowLeft":
-          e.preventDefault();
-          extendToCell = {
-            row,
-            column: Math.max(0, column - 1),
-            value: displayRows[row]?.[Math.max(0, column - 1)] || "",
-          };
-          break;
-        case "ArrowRight":
-          e.preventDefault();
-          extendToCell = {
-            row,
-            column: Math.min(data.headers.length - 1, column + 1),
-            value:
-              displayRows[row]?.[Math.min(data.headers.length - 1, column + 1)] ||
-              "",
-          };
-          break;
-      }
-
-      if (extendToCell) {
-        extendSelection(extendToCell);
-        // Scroll to the extended cell - ensure it's fully visible
-        requestAnimationFrame(() => {
-          // Scroll row into view
-          if (
-            extendToCell.row >= 0 &&
-            extendToCell.row < displayRows.length
-          ) {
-            const virtualItems = rowVirtualizer.getVirtualItems();
-            const virtualItem = virtualItems.find(
-              (item) => item.index === extendToCell.row
-            );
-
-            if (virtualItem && parentRef.current) {
-              const scrollElement = parentRef.current;
-              const cellTop = virtualItem.start;
-              const cellBottom = virtualItem.end;
-              const scrollTop = scrollElement.scrollTop;
-              const scrollHeight = scrollElement.clientHeight;
-              const statisticsBarHeight = 40;
-              const margin = 10;
-              const availableHeight = scrollHeight - statisticsBarHeight - margin;
-              const visibleTop = scrollTop;
-              const visibleBottom = scrollTop + availableHeight;
-
-              if (cellBottom > visibleBottom) {
-                const offset = cellBottom - visibleBottom + margin;
-                scrollElement.scrollTop = scrollTop + offset;
-              } else if (cellTop < visibleTop) {
-                scrollElement.scrollTop = cellTop - margin;
-              }
-            } else {
-              rowVirtualizer.scrollToIndex(extendToCell.row, {
-                align: "center",
-                behavior: "smooth",
-              });
-            }
-          }
-
-          // Scroll column into view
-          if (
-            extendToCell.column >= 0 &&
-            extendToCell.column < (data?.headers.length || 0)
-          ) {
-            const virtualItems = columnVirtualizer.getVirtualItems();
-            const virtualItem = virtualItems.find(
-              (item) => item.index === extendToCell.column
-            );
-
-            if (virtualItem && parentRef.current) {
-              const scrollElement = parentRef.current;
-              const cellLeft = virtualItem.start;
-              const cellRight = virtualItem.end;
-              const scrollLeft = scrollElement.scrollLeft;
-              const scrollWidth = scrollElement.clientWidth;
-              const margin = 10;
-              const visibleLeft = scrollLeft + margin;
-              const visibleRight = scrollLeft + scrollWidth - margin;
-
-              if (cellRight > visibleRight) {
-                const offset = cellRight - visibleRight + margin;
-                scrollElement.scrollLeft = scrollLeft + offset;
-              } else if (cellLeft < visibleLeft) {
-                scrollElement.scrollLeft = cellLeft - margin;
-              }
-            } else {
-              columnVirtualizer.scrollToIndex(extendToCell.column, {
-                align: "center",
-                behavior: "smooth",
-              });
-            }
-          }
-        });
-        return;
-      }
-    }
-
-    // Handle Command/Ctrl + Arrow keys for jumping to edges
-    if (e.metaKey || e.ctrlKey) {
-      switch (e.key) {
-        case "ArrowUp":
-          e.preventDefault();
-          newRow = 0; // Jump to first row
-          break;
-        case "ArrowDown":
-          e.preventDefault();
-          newRow = displayRows.length - 1; // Jump to last row
-          break;
-        case "ArrowLeft":
-          e.preventDefault();
-          newColumn = 0; // Jump to first column
-          break;
-        case "ArrowRight":
-          e.preventDefault();
-          newColumn = data.headers.length - 1; // Jump to last column
-          break;
-        case "Home":
-          // Cmd/Ctrl + Home: 先頭セル(A1)へ
-          e.preventDefault();
-          newRow = 0;
-          newColumn = 0;
-          break;
-        case "End":
-          // Cmd/Ctrl + End: 最終セルへ
-          e.preventDefault();
-          newRow = displayRows.length - 1;
-          newColumn = data.headers.length - 1;
-          break;
-        default:
-          // Let other Cmd/Ctrl combinations pass through
-          break;
-      }
-    } else {
-      // Normal navigation
-      switch (e.key) {
-        case "ArrowUp":
-          e.preventDefault();
-          newRow = Math.max(0, row - 1);
-          break;
-        case "ArrowDown":
-          e.preventDefault();
-          newRow = Math.min(displayRows.length - 1, row + 1);
-          break;
-        case "ArrowLeft":
-          e.preventDefault();
-          newColumn = Math.max(0, column - 1);
-          break;
-        case "ArrowRight":
-          e.preventDefault();
-          newColumn = Math.min(data.headers.length - 1, column + 1);
-          break;
-        case "Home":
-          // 行頭（先頭列）へ
-          e.preventDefault();
-          newColumn = 0;
-          break;
-        case "End":
-          // 行末（最終列）へ
-          e.preventDefault();
-          newColumn = data.headers.length - 1;
-          break;
-        case "PageUp":
-          e.preventDefault();
-          newRow = Math.max(0, row - getPageSize());
-          break;
-        case "PageDown":
-          e.preventDefault();
-          newRow = Math.min(displayRows.length - 1, row + getPageSize());
-          break;
-        case "Enter":
-        case "F2":
-          e.preventDefault();
-          if (selectedCell) {
-            startEditing(selectedCell);
-          }
-          return;
-        case "Delete":
-        case "Backspace":
-          e.preventDefault();
-          deleteSelection();
-          return;
-      }
-    }
-
-    if (newRow !== row || newColumn !== column) {
-      const newCell = {
-        row: newRow,
-        column: newColumn,
-        value: displayRows[newRow]?.[newColumn] || "",
-      };
-      selectCell(newCell);
-
-      // Note: The useEffect hook will handle scrolling to ensure the cell is fully visible
-      // We don't need to scroll here as it will be handled by the useEffect
-    }
-  };
-
-  const handleEditKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      if (editingCell) {
-        updateCell(editingCell, editValue);
-        // Move to next row after saving
-        if (data && editingCell.row < displayRows.length - 1) {
-          const nextCell = {
-            row: editingCell.row + 1,
-            column: editingCell.column,
-            value: displayRows[editingCell.row + 1]?.[editingCell.column] || "",
-          };
-          selectCell(nextCell);
-        }
-        // Return focus to table for arrow key navigation
-        setTimeout(() => {
-          parentRef.current?.focus();
-        }, 0);
-      }
-    } else if (e.key === "Tab") {
-      e.preventDefault();
-      if (editingCell) {
-        updateCell(editingCell, editValue);
-        // Move to next column after saving
-        if (data && editingCell.column < data.headers.length - 1) {
-          const nextCell = {
-            row: editingCell.row,
-            column: editingCell.column + 1,
-            value: displayRows[editingCell.row]?.[editingCell.column + 1] || "",
-          };
-          selectCell(nextCell);
-        }
-        // Return focus to table for arrow key navigation
-        setTimeout(() => {
-          parentRef.current?.focus();
-        }, 0);
-      }
-    } else if (e.key === "Escape") {
-      // Cancel editing without saving
-      stopEditing();
-      // Return focus to table for arrow key navigation
+    const onFocusOut = () => {
       setTimeout(() => {
-        parentRef.current?.focus();
-      }, 0);
+        if (
+          document.activeElement === document.body &&
+          document.hasFocus() &&
+          !document.querySelector('[role="dialog"], [role="menu"], [role="listbox"]')
+        ) {
+          focusGrid();
+        }
+      });
+    };
+    document.addEventListener("focusout", onFocusOut);
+    return () => document.removeEventListener("focusout", onFocusOut);
+  }, []);
+
+  // ---- ポインタ操作 ----
+
+  const hitTest = (clientX: number, clientY: number): Hit => {
+    const element = scrollRef.current!;
+    const rect = element.getBoundingClientRect();
+    const visibleX = clamp(clientX - rect.left, gutterWidth, element.clientWidth - 1);
+    const visibleY = clamp(clientY - rect.top, HEADER_HEIGHT, element.clientHeight - 1);
+    const x = visibleX + element.scrollLeft;
+    const y = visibleY + element.scrollTop;
+    const row = rowVirtualizer.getVirtualItemForOffset(y);
+    const column = columnVirtualizer.getVirtualItemForOffset(x);
+    return {
+      row: row?.index ?? 0,
+      column: column?.index ?? 0,
+      rowEdge: row ? row.index + (y > (row.start + row.end) / 2 ? 1 : 0) : 0,
+      columnEdge: column ? column.index + (x > (column.start + column.end) / 2 ? 1 : 0) : 0,
+      x,
+      y,
+    };
+  };
+
+  /** ドラッグの間だけポインタを追う。端まで来たら自動でスクロールする */
+  const trackDrag = (
+    event: React.PointerEvent,
+    axis: "x" | "y" | "both",
+    onMove: (hit: Hit) => void,
+    onEnd?: (hit: Hit, moved: boolean) => void
+  ) => {
+    const element = scrollRef.current!;
+    const start = { x: event.clientX, y: event.clientY };
+    let point = start;
+    let moved = false;
+
+    const update = () => onMove(hitTest(point.x, point.y));
+    const onPointerMove = (e: PointerEvent) => {
+      // ウィンドウの外でボタンを離すと pointerup が届かないことがある
+      if (e.buttons === 0) return finish();
+      point = { x: e.clientX, y: e.clientY };
+      if (!moved && Math.hypot(point.x - start.x, point.y - start.y) < DRAG_THRESHOLD) return;
+      moved = true;
+      update();
+    };
+    const timer = setInterval(() => {
+      if (!moved) return;
+      const rect = element.getBoundingClientRect();
+      const dx =
+        axis === "y" ? 0 : overshoot(point.x, rect.left + gutterWidth, rect.right - 16);
+      const dy =
+        axis === "x" ? 0 : overshoot(point.y, rect.top + HEADER_HEIGHT, rect.bottom - 16);
+      if (dx === 0 && dy === 0) return;
+      element.scrollBy(dx, dy);
+      update();
+    }, 30);
+    const finish = () => {
+      clearInterval(timer);
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      onEnd?.(hitTest(point.x, point.y), moved);
+    };
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+  };
+
+  const dragToMove = (event: React.PointerEvent, axis: "row" | "column", index: number) => {
+    const { selectedRange: current } = useCsvStore.getState();
+    if (!current) return;
+    trackDrag(
+      event,
+      axis === "row" ? "y" : "x",
+      (hit) => setDrop({ axis, index: axis === "row" ? hit.rowEdge : hit.columnEdge }),
+      (hit, moved) => {
+        setDrop(null);
+        // 動かさずに離したら、ただのクリックとして1つだけ選び直す
+        if (axis === "row") {
+          if (moved) store.moveRows(current.startRow, current.endRow, hit.rowEdge);
+          else store.selectRow(index);
+        } else {
+          if (moved) store.moveColumns(current.startColumn, current.endColumn, hit.columnEdge);
+          else store.selectColumn(index);
+        }
+      }
+    );
+  };
+
+  const partOf = (target: EventTarget) => {
+    const element = (target as Element).closest<HTMLElement>("[data-part]");
+    return {
+      part: element?.dataset.part,
+      row: Number(element?.dataset.row ?? 0),
+      column: Number(element?.dataset.column ?? 0),
+    };
+  };
+
+  const onPointerDown = (event: React.PointerEvent) => {
+    if (event.button !== 0 || isEditSurface(event.target)) return;
+    const { part, row, column } = partOf(event.target);
+    if (part === "none") return;
+    store.commitEditing();
+    forgetTabStart();
+    focusGrid();
+    // Control + クリックは macOS では右クリック。メニュー側で扱う
+    if (event.ctrlKey && navigator.platform.startsWith("Mac")) return;
+
+    if (part === "cell") {
+      if (event.shiftKey) store.extendSelection({ row, column });
+      else store.selectCell({ row, column });
+      let last = { row, column };
+      trackDrag(event, "both", (hit) => {
+        if (hit.row === last.row && hit.column === last.column) return;
+        last = hit;
+        store.extendSelection(hit);
+      });
+    } else if (part === "row-header") {
+      if (rowSelection(row) === "all" && !event.shiftKey) return dragToMove(event, "row", row);
+      store.selectRow(row, { extend: event.shiftKey });
+      trackDrag(event, "y", (hit) => store.selectRow(hit.row, { extend: true }));
+    } else if (part === "column-header") {
+      if (columnSelection(column) === "all" && !event.shiftKey) {
+        return dragToMove(event, "column", column);
+      }
+      store.selectColumn(column, { extend: event.shiftKey });
+      trackDrag(event, "x", (hit) => store.selectColumn(hit.column, { extend: true }));
+    } else if (part === "corner") {
+      store.selectAll();
     }
   };
 
-  if (!data) {
-    return (
-      <div className="flex-1 flex items-center justify-center bg-background">
-        <div className="text-center text-muted-foreground">
-          <div className="text-lg mb-2">No CSV file loaded</div>
-          <div className="text-sm">Click "Open" to load a CSV file</div>
-        </div>
-      </div>
-    );
-  }
+  const onDoubleClick = (event: React.MouseEvent) => {
+    if (isEditSurface(event.target)) return;
+    const { part, row, column } = partOf(event.target);
+    if (part === "cell") store.startEditing({ row, column });
+    else if (part === "column-header") setRenaming(column);
+  };
 
-  // Safety check for data structure
-  if (
-    !data.rows ||
-    !data.headers ||
-    !Array.isArray(data.rows) ||
-    !Array.isArray(data.headers)
-  ) {
-    console.error("Invalid CSV data structure:", data);
-    return (
-      <div className="flex-1 flex items-center justify-center bg-background">
-        <div className="text-center text-destructive">
-          <div className="text-lg mb-2">Invalid CSV data</div>
-          <div className="text-sm">Please try loading the file again</div>
-        </div>
-      </div>
-    );
-  }
+  const onContextMenu = (event: React.MouseEvent) => {
+    if (isEditSurface(event.target)) return;
+    event.preventDefault();
+    const { part, row, column } = partOf(event.target);
+    const at = { row, column, x: event.clientX, y: event.clientY };
+    store.commitEditing();
+    // 選択の外で右クリックしたときは、その場所を選び直す
+    if (part === "cell") {
+      if (rowSelection(row) === "none" || columnSelection(column) === "none") {
+        store.selectCell({ row, column });
+      }
+      setMenu({ kind: "cell", ...at });
+    } else if (part === "row-header") {
+      if (rowSelection(row) !== "all") store.selectRow(row);
+      setMenu({ kind: "row", ...at });
+    } else if (part === "column-header") {
+      openColumnMenu(column, at.x, at.y);
+    }
+  };
 
-  // Debug logging
-  useEffect(() => {
-    console.log("CsvTable Debug:", {
-      dataLength: data?.rows.length || 0,
-      headersLength: data?.headers.length || 0,
-      hasData: !!data,
-    });
-  }, [data]);
+  const openColumnMenu = (column: number, x: number, y: number) => {
+    if (columnSelection(column) !== "all") store.selectColumn(column);
+    setMenu({ kind: "column", row: 0, column, x, y });
+  };
+
+  const startFill = (event: React.PointerEvent) => {
+    event.stopPropagation();
+    if (event.button !== 0 || !bounds || !selectionBox) return;
+    const origin = bounds;
+    const { left, top, width, height } = selectionBox;
+    let target: Bounds = origin;
+    trackDrag(
+      event,
+      "both",
+      (hit) => {
+        const below = hit.y - (top + height);
+        const beyond = hit.x - (left + width);
+        // 縦と横のうち、大きく動いたほうへ伸ばす
+        if (below <= 0 && beyond <= 0) target = origin;
+        else if (below >= beyond) target = { ...origin, endRow: Math.max(origin.endRow, hit.row) };
+        else target = { ...origin, endColumn: Math.max(origin.endColumn, hit.column) };
+        setFillTarget(target === origin ? null : target);
+      },
+      () => {
+        setFillTarget(null);
+        store.fillFromHandle(origin, target);
+      }
+    );
+  };
+
+  /** 複数の列を選んでいるときは、まとめて同じ操作を適用する */
+  const columnsToResize = (column: number) =>
+    bounds && columnSelection(column) === "all"
+      ? range(bounds.startColumn, bounds.endColumn)
+      : [column];
+
+  const startResize = (event: React.PointerEvent, column: number) => {
+    event.stopPropagation();
+    if (event.button !== 0) return;
+    const startX = event.clientX;
+    const startWidth = store.getColumnWidth(column);
+    const targets = columnsToResize(column);
+    const onMove = (e: PointerEvent) => {
+      const width = clamp(startWidth + e.clientX - startX, MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
+      targets.forEach((index) => store.setColumnWidth(index, width));
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      void store.saveViewState();
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  // ---- キー操作 ----
+
+  const onIdleKeyDown = (event: React.KeyboardEvent) => {
+    const command = event.metaKey || event.ctrlKey;
+    const { shiftKey, key } = event;
+    const run = (action: () => void) => {
+      event.preventDefault();
+      action();
+    };
+    const pageRows = Math.max(
+      1,
+      Math.floor(((scrollRef.current?.clientHeight ?? 0) - HEADER_HEIGHT) / ROW_HEIGHT) - 1
+    );
+
+    if (command) {
+      switch (key.toLowerCase()) {
+        case "a":
+          return run(store.selectAll);
+        case "c":
+          return run(() => void store.copySelection());
+        case "x":
+          return run(store.cutSelection);
+        case "v":
+          return run(() => void store.paste());
+        case "d":
+          return run(store.fillDown);
+        case "z":
+          return run(shiftKey ? store.redo : store.undo);
+        case "y":
+          return run(store.redo);
+        case "i":
+          if (shiftKey && active) run(() => store.insertRows("below", active.row, 1));
+          return;
+        case "-":
+          return run(() => {
+            if (!bounds) return;
+            if (selectedRange?.type === "row") {
+              store.deleteRows(range(bounds.startRow, bounds.endRow));
+            } else if (selectedRange?.type === "column") {
+              store.deleteColumns(range(bounds.startColumn, bounds.endColumn));
+            } else {
+              store.notify("行番号か列名をクリックして、行または列を選んでから削除してください");
+            }
+          });
+        case "arrowup":
+          return run(() => moveBy(-Infinity, 0, shiftKey));
+        case "arrowdown":
+          return run(() => moveBy(Infinity, 0, shiftKey));
+        case "arrowleft":
+          return run(() => moveBy(0, -Infinity, shiftKey));
+        case "arrowright":
+          return run(() => moveBy(0, Infinity, shiftKey));
+        case "home":
+          return run(() => moveTo(0, 0, shiftKey));
+        case "end":
+          return run(() => moveTo(rows.length - 1, headers.length - 1, shiftKey));
+      }
+      return;
+    }
+
+    switch (key) {
+      case "ArrowUp":
+        return run(() => moveBy(-1, 0, shiftKey));
+      case "ArrowDown":
+        return run(() => moveBy(1, 0, shiftKey));
+      case "ArrowLeft":
+        return run(() => moveBy(0, -1, shiftKey));
+      case "ArrowRight":
+        return run(() => moveBy(0, 1, shiftKey));
+      case "Home":
+        return run(() => moveBy(0, -Infinity, shiftKey));
+      case "End":
+        return run(() => moveBy(0, Infinity, shiftKey));
+      case "PageUp":
+        return run(() => moveBy(-pageRows, 0, shiftKey));
+      case "PageDown":
+        return run(() => moveBy(pageRows, 0, shiftKey));
+      case "Tab":
+        return run(() => moveByTab(shiftKey));
+      case "Enter":
+      case "F2":
+        return run(() => active && store.startEditing(active));
+      case "Delete":
+      case "Backspace":
+        return run(store.deleteSelection);
+    }
+  };
+
+  if (!view) return null;
+
+  const showFillHandle =
+    selectionBox && !editingCell && selectedRange?.type !== "row" && selectedRange?.type !== "column";
+  const lastRowEnd = rowPositions[rows.length - 1]?.end ?? HEADER_HEIGHT;
+  const columnsEnd = columnPositions[headers.length - 1]?.end ?? gutterWidth;
 
   return (
-    <div className="flex-1 flex flex-col bg-background relative overflow-hidden">
-      {/* Filter Bar */}
-      <FilterBar
-        filters={filters}
-        headers={data?.headers || []}
-        onAddFilter={addFilter}
-        onUpdateFilter={updateFilter}
-        onRemoveFilter={removeFilter}
-        onClearAll={clearFilters}
-      />
-
-      {/* Column Headers */}
-      <div className="sticky top-0 z-10 bg-muted border-b border-border shrink-0 overflow-hidden">
-        <div className="flex">
-          {/* Row number column header */}
+    <div className="relative min-h-0 flex-1">
+      <div
+        ref={scrollRef}
+        role="grid"
+        aria-rowcount={rows.length}
+        aria-colcount={headers.length}
+        className="isolate h-full overflow-auto overscroll-contain bg-muted/30"
+        onPointerDown={onPointerDown}
+        onDoubleClick={onDoubleClick}
+        onContextMenu={onContextMenu}
+        // 表の中を押しても、入力欄からフォーカスを外さない
+        onMouseDown={(e) => {
+          if (!(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) {
+            e.preventDefault();
+          }
+        }}
+      >
+        <div className="relative" style={{ width: totalWidth, height: totalHeight }}>
+          {/* セルの背景。表の外側と見分けがつくようにする */}
           <div
-            className="w-12 h-10 border-r border-border bg-muted/80 flex items-center justify-center text-xs font-medium cursor-pointer hover:bg-accent"
-            onMouseDown={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              selectAll();
-            }}
-          >
-            #
-          </div>
-
-          {/* Column headers */}
-          <div
-            ref={headerRef}
-            className="flex relative overflow-x-hidden flex-1"
+            className="absolute bg-background"
             style={{
-              height: "40px",
+              left: gutterWidth,
+              top: HEADER_HEIGHT,
+              width: columnsEnd - gutterWidth,
+              height: lastRowEnd - HEADER_HEIGHT,
             }}
+          />
+
+          <div
+            role="row"
+            className="sticky top-0 z-20 flex"
+            style={{ width: totalWidth, height: HEADER_HEIGHT }}
           >
             <div
-              className="relative"
-              style={{
-                width: columnVirtualizer.getTotalSize(),
-                height: "40px",
-              }}
+              data-part="corner"
+              title="すべて選択（⌘A）"
+              className="sticky left-0 z-10 h-full shrink-0 cursor-pointer border-b border-r border-border bg-[hsl(var(--muted))] hover:bg-accent"
+              style={{ width: gutterWidth }}
+            />
+            <div
+              className="shrink-0"
+              style={{ width: (virtualColumns[0]?.start ?? gutterWidth) - gutterWidth }}
+            />
+            {virtualColumns.map(({ index, key, size }) => {
+              const sortIndex = currentSort.columns.findIndex((c) => c.column_index === index);
+              return (
+                <HeaderCell
+                  key={key}
+                  headers={headers}
+                  index={index}
+                  width={size}
+                  selection={columnSelection(index)}
+                  sort={
+                    sortIndex < 0
+                      ? undefined
+                      : {
+                          direction: currentSort.columns[sortIndex].direction,
+                          priority: currentSort.columns.length > 1 ? sortIndex + 1 : null,
+                        }
+                  }
+                  added={changes.addedColumns.has(columnIds[index])}
+                  nameBefore={changes.renamedColumns.get(columnIds[index])}
+                  renaming={renaming === index}
+                  onRename={(name) => store.renameColumn(index, name)}
+                  onRenameEnd={() => setRenaming(null)}
+                  onOpenMenu={(rect) => openColumnMenu(index, rect.left, rect.bottom)}
+                  onResizeStart={(event) => startResize(event, index)}
+                  onAutoFit={() => columnsToResize(index).forEach(store.autoFitColumn)}
+                />
+              );
+            })}
+            <button
+              type="button"
+              tabIndex={-1}
+              data-part="none"
+              title="列を追加"
+              aria-label="列を追加"
+              onClick={() => store.insertColumns("after", headers.length - 1, 1)}
+              className="absolute flex h-full items-center justify-center text-muted-foreground hover:bg-accent hover:text-foreground"
+              style={{ left: columnsEnd, width: ADD_COLUMN_WIDTH }}
             >
-              {columnVirtualizer.getVirtualItems().map((virtualColumn) => {
-                const isColumnSelected =
-                  selectedRange?.type === "column" &&
-                  selectedRange.startColumn <= virtualColumn.index &&
-                  selectedRange.endColumn >= virtualColumn.index;
+              <Plus className="h-4 w-4" />
+            </button>
+          </div>
 
-                return (
-                  <div
-                    key={virtualColumn.index}
-                    className={cn(
-                      "border-r border-border bg-muted/80 flex items-center px-2 text-xs font-medium truncate cursor-pointer hover:bg-accent transition-colors relative overflow-visible",
-                      {
-                        "bg-primary/20 border-primary": isColumnSelected,
-                      }
-                    )}
-                    style={{
-                      position: "absolute",
-                      top: 0,
+          {virtualRows.map(({ index, key, start }) => (
+            <GridRow
+              key={key}
+              index={index}
+              label={(rowMap ? rowMap[index] : index) + 1}
+              row={rows[index]}
+              rowId={rowIds[index]}
+              columnIds={columnIds}
+              top={start}
+              width={totalWidth}
+              gutterWidth={gutterWidth}
+              columns={virtualColumns}
+              changes={changes}
+              wrap={wrap}
+              selection={rowSelection(index)}
+              matches={matchesByRow.get(index)}
+              currentMatch={currentMatch?.row === index ? currentMatch.column : undefined}
+              measure={wrap ? rowVirtualizer.measureElement : undefined}
+            />
+          ))}
+
+          {selectionBox && (
+            <div
+              data-testid="selection"
+              className={cn(
+                "pointer-events-none absolute z-[4] border-2 border-selection",
+                selectedRange && "bg-selection/10"
+              )}
+              style={{
+                ...selectionBox,
+                left: selectionBox.left - 1,
+                top: selectionBox.top - 1,
+                width: selectionBox.width + 1,
+                height: selectionBox.height + 1,
+              }}
+            />
+          )}
+          {selectedRange?.type === "range" && activeBox && (
+            <div
+              className="pointer-events-none absolute z-[4] border border-selection"
+              style={activeBox}
+            />
+          )}
+          {fillBox && (
+            <div
+              className="pointer-events-none absolute z-[5] border-2 border-dashed border-selection"
+              style={fillBox}
+            />
+          )}
+          {showFillHandle && selectionBox && (
+            <div
+              data-part="none"
+              data-testid="fill-handle"
+              title="ドラッグで続きを入力"
+              onPointerDown={startFill}
+              className="absolute z-[6] h-[9px] w-[9px] cursor-crosshair border border-white bg-selection"
+              style={{
+                left: selectionBox.left + selectionBox.width - 5,
+                top: selectionBox.top + selectionBox.height - 5,
+              }}
+            />
+          )}
+          {drop && (
+            <div
+              className={cn(
+                "pointer-events-none absolute rounded bg-selection",
+                drop.axis === "row" ? "z-[11] h-1" : "z-[21] w-1"
+              )}
+              style={
+                drop.axis === "row"
+                  ? {
                       left: 0,
-                      width: virtualColumn.size,
-                      height: "40px",
-                      transform: `translateX(${virtualColumn.start}px)`,
-                    }}
-                    onMouseDown={(e) => {
-                      // Don't handle column selection if clicking on drag handle
-                      if ((e.target as Element).closest('[draggable="true"]')) {
-                        return;
-                      }
-                      // メニューボタン等のクリックでは列選択を変更しない（複数列選択を維持）
-                      if ((e.target as Element).closest("button")) {
-                        return;
-                      }
-                      e.preventDefault();
-                      e.stopPropagation();
-                      handleColumnHeaderClick(virtualColumn.index, e);
-                    }}
-                    onDragOver={(e) =>
-                      handlers.onDragOver(virtualColumn.index, e)
+                      width: totalWidth,
+                      top: (rowPositions[drop.index]?.start ?? lastRowEnd) - 2,
                     }
-                    onDragLeave={handlers.onDragLeave}
-                    onDragEnter={(e) => e.preventDefault()}
-                    onContextMenu={(e) =>
-                      handleHeaderContextMenu(virtualColumn.index, e)
+                  : {
+                      top: 0,
+                      height: lastRowEnd,
+                      left: (columnPositions[drop.index]?.start ?? columnsEnd) - 2,
                     }
-                    onDoubleClick={(e) => {
-                      // Don't start editing if clicking on drag handle or menu
-                      if (
-                        (e.target as Element).closest('[draggable="true"]') ||
-                        (e.target as Element).closest("button")
-                      ) {
-                        return;
-                      }
-                      e.preventDefault();
-                      e.stopPropagation();
-                      const currentName =
-                        displayData?.headers[virtualColumn.index] ||
-                        `Column ${virtualColumn.index + 1}`;
-                      setHeaderEditValue(currentName);
-                      setEditingHeaderColumn(virtualColumn.index);
-                    }}
-                  >
-                    <DragHandle
-                      type="column"
-                      index={virtualColumn.index}
-                      isDragging={
-                        dragState.draggedIndex === virtualColumn.index &&
-                        dragState.draggedType === "column"
-                      }
-                      isDropTarget={
-                        dragState.dropTargetIndex === virtualColumn.index &&
-                        dragState.draggedType === "column"
-                      }
-                      onDragStart={handlers.onDragStart}
-                      onDragEnd={handlers.onDragEnd}
-                      className="w-4 h-full mr-1"
-                    />
-                    {editingHeaderColumn === virtualColumn.index ? (
-                      <Input
-                        ref={headerInputRef}
-                        value={headerEditValue}
-                        onChange={(e) => setHeaderEditValue(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            if (headerEditValue.trim()) {
-                              renameColumn(
-                                virtualColumn.index,
-                                headerEditValue.trim()
-                              );
-                            }
-                            setEditingHeaderColumn(null);
-                          } else if (e.key === "Escape") {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setEditingHeaderColumn(null);
-                            setHeaderEditValue("");
-                          }
-                        }}
-                        onBlur={() => {
-                          if (headerEditValue.trim()) {
-                            renameColumn(
-                              virtualColumn.index,
-                              headerEditValue.trim()
-                            );
-                          }
-                          setEditingHeaderColumn(null);
-                        }}
-                        onClick={(e) => e.stopPropagation()}
-                        className="flex-1 h-7 px-1 text-xs font-medium"
-                        autoFocus
-                      />
-                    ) : (
-                      <span className="flex-1 truncate">
-                        {displayData?.headers[virtualColumn.index] ||
-                          `Column ${virtualColumn.index + 1}`}
-                      </span>
-                    )}
-                    <ColumnMenu
-                      columnIndex={virtualColumn.index}
-                      columnName={
-                        displayData?.headers[virtualColumn.index] ||
-                        `Column ${virtualColumn.index + 1}`
-                      }
-                      selectedColumnCount={
-                        columnSelectionInfo(virtualColumn.index).count
-                      }
-                      onAddColumn={(position) => {
-                        const { inSelection, count } = columnSelectionInfo(
-                          virtualColumn.index
-                        );
-                        if (inSelection && count > 1) {
-                          // 複数列選択中は選択列数ぶんまとめて挿入
-                          insertColumns(position, virtualColumn.index, count);
-                        } else {
-                          addColumn(position, virtualColumn.index);
-                        }
-                      }}
-                      onDeleteColumn={() => {
-                        const { inSelection } = columnSelectionInfo(
-                          virtualColumn.index
-                        );
-                        // クリックした列が選択に含まれる場合は選択全体を削除
-                        if (inSelection) {
-                          deleteSelectedColumns();
-                        } else {
-                          deleteColumn(virtualColumn.index);
-                        }
-                      }}
-                      onStartRename={() => {
-                        // モーダルを使わずヘッダのインライン編集を開始（確認レス）
-                        const currentName =
-                          displayData?.headers[virtualColumn.index] ||
-                          `Column ${virtualColumn.index + 1}`;
-                        setHeaderEditValue(currentName);
-                        setEditingHeaderColumn(virtualColumn.index);
-                      }}
-                    />
-                    <ColumnResizeHandle
-                      columnIndex={virtualColumn.index}
-                      onResize={setColumnWidth}
-                      currentWidth={getColumnWidth(virtualColumn.index)}
-                    />
-                    <DropZoneIndicator
-                      type="column"
-                      position="before"
-                      isVisible={
-                        dragState.dropTargetIndex === virtualColumn.index &&
-                        dragState.draggedType === "column"
-                      }
-                    />
-                  </div>
-                );
-              })}
+              }
+            />
+          )}
+
+          <CellEditor
+            rect={activeBox}
+            wrap={wrap}
+            label={
+              active
+                ? `${cellAddress(active.row, active.column)} ${columnName(headers, active.column)}`
+                : "セルの値"
+            }
+            onIdleKeyDown={onIdleKeyDown}
+          />
+
+          <div className="absolute" style={{ top: lastRowEnd, left: 0, width: totalWidth }}>
+            <div className="sticky left-0 inline-flex items-center gap-2 p-1.5">
+              <Button
+                data-part="none"
+                variant="ghost"
+                size="sm"
+                tabIndex={-1}
+                className="h-7 px-2 text-muted-foreground"
+                onClick={store.appendRow}
+              >
+                <Plus />
+                行を追加
+              </Button>
+              {rows.length === 0 && (
+                <span className="text-xs text-muted-foreground">
+                  {rowMap ? "条件に合う行はありません" : "まだ行がありません"}
+                </span>
+              )}
             </div>
           </div>
         </div>
       </div>
 
-      {/* Table Body with Virtual Scrolling */}
-      <div
-        ref={parentRef}
-        className={cn(
-          "flex-1 overflow-auto focus:outline-none scroll-smooth",
-          styles.scrollContainer,
-          styles.noFocusOutline
-        )}
-        tabIndex={0}
-        onKeyDown={handleKeyDown}
-      >
-        {/* Empty table state */}
-        {displayData && displayData.rows.length === 0 ? (
-          <div className="flex-1 flex items-start justify-center pt-32">
-            <div className="text-center space-y-4">
-              <div className="text-muted-foreground">
-                <div className="text-lg mb-2">テーブルが空です</div>
-                <div className="text-sm mb-4">
-                  データを入力するために行を追加してください
-                </div>
-              </div>
-              <Button
-                onClick={() => {
-                  addRow("below", undefined);
-                  // Focus first cell after adding row
-                  setTimeout(() => {
-                    const updatedData = useCsvStore.getState().data;
-                    if (updatedData && updatedData.headers.length > 0) {
-                      const firstCell = {
-                        row: 0,
-                        column: 0,
-                        value: "",
-                      };
-                      selectCell(firstCell);
-                      startEditing(firstCell);
-                    }
-                  }, 100);
-                }}
-                className="gap-2"
-              >
-                <Plus className="h-4 w-4" />
-                行を追加
-              </Button>
-              <div className="text-xs text-muted-foreground mt-2">
-                Cmd+Shift+I または Ctrl+Shift+I でも行を追加できます
-              </div>
-            </div>
-          </div>
-        ) : (
-          <div
-            style={{
-              height: rowVirtualizer.getTotalSize() + 40, // Add padding for statistics bar
-              width: columnVirtualizer.getTotalSize() + 48,
-              position: "relative",
-              minWidth: "100%",
-            }}
-          >
-            {rowVirtualizer.getVirtualItems().map((virtualRow) => (
-              <div key={virtualRow.index} className="flex">
-                {/* Row number */}
-                <RowMenu
-                  rowIndex={virtualRow.index}
-                  selectedRowCount={rowSelectionInfo(virtualRow.index).count}
-                  onAddRow={(position) => {
-                    const { inSelection, count } = rowSelectionInfo(
-                      virtualRow.index
-                    );
-                    if (inSelection && count > 1) {
-                      // 複数行選択中は選択行数ぶんまとめて挿入
-                      insertRows(position, virtualRow.index, count);
-                    } else {
-                      addRow(position, virtualRow.index);
-                    }
-                  }}
-                  onDeleteRow={() => {
-                    const { inSelection } = rowSelectionInfo(virtualRow.index);
-                    // 右クリックした行が選択に含まれる場合は選択全体を削除
-                    if (inSelection) {
-                      deleteSelectedRows();
-                    } else {
-                      deleteRow(virtualRow.index);
-                    }
-                  }}
-                  onDuplicateRow={() => {
-                    duplicateRow(virtualRow.index);
-                  }}
-                >
-                  <div
-                    className={cn(
-                      "w-12 border-r border-b border-border bg-muted/50 flex items-center justify-center text-xs text-muted-foreground cursor-pointer hover:bg-accent transition-colors",
-                      {
-                        "bg-primary/20 border-primary":
-                          selectedRange?.type === "row" &&
-                          selectedRange.startRow <= virtualRow.index &&
-                          selectedRange.endRow >= virtualRow.index,
-                      }
-                    )}
-                    style={{
-                      position: "absolute",
-                      top: 0,
-                      left: 0,
-                      height: virtualRow.size,
-                      transform: `translateY(${virtualRow.start}px)`,
-                    }}
-                    onMouseDown={(e) => {
-                      // Don't handle row selection if clicking on drag handle
-                      if ((e.target as Element).closest('[draggable="true"]')) {
-                        return;
-                      }
-                      // 右クリックが既存の行選択内なら選択を維持（複数行の一括操作のため）
-                      if (
-                        e.button === 2 &&
-                        rowSelectionInfo(virtualRow.index).inSelection
-                      ) {
-                        return;
-                      }
-                      e.preventDefault();
-                      e.stopPropagation();
-                      handleRowHeaderClick(virtualRow.index, e);
-                    }}
-                    onDragOver={(e) => handlers.onDragOver(virtualRow.index, e)}
-                    onDragLeave={handlers.onDragLeave}
-                    onDragEnter={(e) => e.preventDefault()}
-                  >
-                    <DragHandle
-                      type="row"
-                      index={virtualRow.index}
-                      isDragging={
-                        dragState.draggedIndex === virtualRow.index &&
-                        dragState.draggedType === "row"
-                      }
-                      isDropTarget={
-                        dragState.dropTargetIndex === virtualRow.index &&
-                        dragState.draggedType === "row"
-                      }
-                      onDragStart={handlers.onDragStart}
-                      onDragEnd={handlers.onDragEnd}
-                      className="w-3 h-4 mb-1"
-                    />
-                    <span className="text-xs">{virtualRow.index + 1}</span>
-                    <DropZoneIndicator
-                      type="row"
-                      position="before"
-                      isVisible={
-                        dragState.dropTargetIndex === virtualRow.index &&
-                        dragState.draggedType === "row"
-                      }
-                    />
-                  </div>
-                </RowMenu>
-
-                {/* Data cells */}
-                {columnVirtualizer.getVirtualItems().map((virtualColumn) => {
-                  const cellValue =
-                    displayData?.rows[virtualRow.index]?.[
-                      virtualColumn.index
-                    ] || "";
-                  const isSelected =
-                    selectedCell?.row === virtualRow.index &&
-                    selectedCell?.column === virtualColumn.index;
-                  const isEditing =
-                    editingCell?.row === virtualRow.index &&
-                    editingCell?.column === virtualColumn.index;
-
-                  // Check if cell is in selected range
-                  // Only apply range selection logic when type is 'range'
-                  const isInRange =
-                    selectedRange?.type === "range" &&
-                    virtualRow.index >= selectedRange.startRow &&
-                    virtualRow.index <= selectedRange.endRow &&
-                    virtualColumn.index >= selectedRange.startColumn &&
-                    virtualColumn.index <= selectedRange.endColumn;
-
-                  // Check if cell is in selected row (when type is 'row')
-                  const isInSelectedRow =
-                    selectedRange?.type === "row" &&
-                    virtualRow.index >= selectedRange.startRow &&
-                    virtualRow.index <= selectedRange.endRow;
-
-                  // Check if cell is in selected column (when type is 'column')
-                  const isInSelectedColumn =
-                    selectedRange?.type === "column" &&
-                    virtualColumn.index >= selectedRange.startColumn &&
-                    virtualColumn.index <= selectedRange.endColumn;
-
-                  // Check if this is the focus cell (active end of selection)
-                  const isFocusCell =
-                    selectedRange?.type === "range" &&
-                    selectedRange.focusRow === virtualRow.index &&
-                    selectedRange.focusColumn === virtualColumn.index;
-
-                  // Check if cell is in search results (only if there are results)
-                  const hasSearchResults = searchResults.length > 0;
-                  const searchResultIndex = hasSearchResults
-                    ? searchResults.findIndex(
-                        (result) =>
-                          result.row === virtualRow.index &&
-                          result.column === virtualColumn.index
-                      )
-                    : -1;
-                  const isSearchResult = searchResultIndex !== -1;
-                  const isCurrentSearchResult =
-                    hasSearchResults &&
-                    searchResultIndex === currentSearchIndex;
-
-                  return (
-                    <div
-                      key={`${virtualRow.index}-${virtualColumn.index}`}
-                      data-row-index={virtualRow.index}
-                      data-column-index={virtualColumn.index}
-                      className={cn(
-                        "border-r border-b border-border bg-background flex px-2 text-sm cursor-cell transition-colors hover:bg-accent outline-none overflow-hidden",
-                        wrapText ? "items-start py-1" : "items-center",
-                        {
-                          "bg-primary/10 border-primary border-2 z-10":
-                            isSelected && !isEditing && !isCurrentSearchResult,
-                          "bg-accent border-primary border-2 z-20 ring-2 ring-primary/50":
-                            isEditing,
-                          "bg-primary/5":
-                            (isInRange ||
-                              isInSelectedRow ||
-                              isInSelectedColumn) &&
-                            !isSelected &&
-                            !isEditing &&
-                            !isFocusCell &&
-                            !isSearchResult,
-                          "bg-primary/15 border-primary/50 border-2 z-15":
-                            isFocusCell && !isEditing && !isCurrentSearchResult,
-                          "bg-yellow-200 border-yellow-400 border-2 z-[5]":
-                            isSearchResult &&
-                            !isCurrentSearchResult &&
-                            !isEditing,
-                          "bg-orange-300 border-orange-500 border-2 z-[30] ring-2 ring-orange-400":
-                            isCurrentSearchResult && !isEditing,
-                        }
-                      )}
-                      style={{
-                        position: "absolute",
-                        top: 0,
-                        left: 48,
-                        width: virtualColumn.size,
-                        height: virtualRow.size,
-                        transform: `translate(${virtualColumn.start}px, ${virtualRow.start}px)`,
-                        backfaceVisibility: "hidden",
-                      }}
-                      onMouseDown={handleCellMouseDown}
-                      onClick={(e) =>
-                        handleCellClick(
-                          virtualRow.index,
-                          virtualColumn.index,
-                          e
-                        )
-                      }
-                      onDoubleClick={() =>
-                        handleCellDoubleClick(
-                          virtualRow.index,
-                          virtualColumn.index
-                        )
-                      }
-                      onContextMenu={(e) =>
-                        handleCellContextMenu(
-                          virtualRow.index,
-                          virtualColumn.index,
-                          e
-                        )
-                      }
-                      tabIndex={-1}
-                    >
-                      {isEditing ? (
-                        <input
-                          type="text"
-                          value={editValue}
-                          onChange={(e) => setEditValue(e.target.value)}
-                          onKeyDown={handleEditKeyDown}
-                          onBlur={() => {
-                            if (editingCell) {
-                              updateCell(editingCell, editValue);
-                              setTimeout(() => {
-                                parentRef.current?.focus();
-                              }, 0);
-                            }
-                          }}
-                          className="w-full bg-transparent border-none outline-none text-sm font-medium text-foreground placeholder:text-muted-foreground"
-                          autoFocus
-                          autoComplete="off"
-                          spellCheck={false}
-                        />
-                      ) : (
-                        <span
-                          className={cn(
-                            "w-full block",
-                            wrapText
-                              ? "whitespace-pre-wrap break-words"
-                              : "truncate"
-                          )}
-                          title={cellValue.length > 20 ? cellValue : undefined}
-                        >
-                          {cellValue}
-                        </span>
-                      )}
-                      {/* フィルハンドル（選択の右下） */}
-                      {isFillHandleCell(virtualRow.index, virtualColumn.index) &&
-                        !isEditing && (
-                          <div
-                            className="absolute -bottom-[3px] -right-[3px] h-[7px] w-[7px] cursor-crosshair rounded-[1px] bg-primary border border-background z-30"
-                            onMouseDown={startFill}
-                            title="ドラッグしてフィル"
-                          />
-                        )}
-                    </div>
-                  );
-                })}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* データセルの右クリックメニュー（確認ダイアログなし・全操作 Undo 可能） */}
-      {cellMenu &&
-        (() => {
-          const { rows, columns } = computeMenuTargets();
-          const rowDeleteLabel =
-            rows.length > 1 ? `${rows.length}行を削除` : "行を削除";
-          const columnDeleteLabel =
-            columns.length > 1 ? `${columns.length}列を削除` : "列を削除";
-          const menuRow = cellMenu.row;
-          const menuColumn = cellMenu.column;
-          return (
-            <CellContextMenu
-              state={cellMenu}
-              onClose={() => setCellMenu(null)}
-              canPaste={!!clipboard}
-              rowDeleteLabel={rowDeleteLabel}
-              columnDeleteLabel={columnDeleteLabel}
-              onCut={cutSelection}
-              onCopy={() => {
-                copySelection().catch((error) => {
-                  console.error("Failed to copy selection:", error);
-                });
-              }}
-              onPaste={() => paste()}
-              onClearContents={deleteSelection}
-              onInsertRowAbove={() =>
-                insertRows("above", menuRow, rows.length)
-              }
-              onInsertRowBelow={() =>
-                insertRows("below", menuRow, rows.length)
-              }
-              onDeleteRow={() => deleteRows(rows)}
-              onInsertColumnBefore={() =>
-                insertColumns("before", menuColumn, columns.length)
-              }
-              onInsertColumnAfter={() =>
-                insertColumns("after", menuColumn, columns.length)
-              }
-              onDeleteColumn={() => deleteColumns(columns)}
-            />
-          );
-        })()}
-
-      {/* 列ヘッダーの右クリックメニュー */}
-      {headerMenu &&
-        (() => {
-          const menuColumn = headerMenu.columnIndex;
-          const { inSelection, count } = columnSelectionInfo(menuColumn);
-          const effectiveCount = inSelection ? count : 1;
-          const columnDeleteLabel =
-            effectiveCount > 1
-              ? `${effectiveCount}列を削除`
-              : "列を削除";
-          const addBeforeLabel =
-            effectiveCount > 1
-              ? `前に${effectiveCount}列追加`
-              : "前に列を追加";
-          const addAfterLabel =
-            effectiveCount > 1
-              ? `後に${effectiveCount}列追加`
-              : "後に列を追加";
-          return (
-            <HeaderContextMenu
-              state={headerMenu}
-              onClose={() => setHeaderMenu(null)}
-              columnDeleteLabel={columnDeleteLabel}
-              addBeforeLabel={addBeforeLabel}
-              addAfterLabel={addAfterLabel}
-              onRename={() => {
-                const currentName =
-                  displayData?.headers[menuColumn] ||
-                  `Column ${menuColumn + 1}`;
-                setHeaderEditValue(currentName);
-                setEditingHeaderColumn(menuColumn);
-              }}
-              onInsertColumnBefore={() => {
-                if (inSelection && count > 1) {
-                  insertColumns("before", menuColumn, count);
-                } else {
-                  addColumn("before", menuColumn);
-                }
-              }}
-              onInsertColumnAfter={() => {
-                if (inSelection && count > 1) {
-                  insertColumns("after", menuColumn, count);
-                } else {
-                  addColumn("after", menuColumn);
-                }
-              }}
-              onDeleteColumn={() => {
-                if (inSelection) {
-                  deleteSelectedColumns();
-                } else {
-                  deleteColumn(menuColumn);
-                }
-              }}
-            />
-          );
-        })()}
+      <GridMenu target={menu} onClose={() => setMenu(null)} onRenameColumn={setRenaming} />
     </div>
   );
 }

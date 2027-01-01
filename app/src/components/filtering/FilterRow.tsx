@@ -3,6 +3,7 @@ import { Button } from '../ui/Button';
 import { Input } from '../ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../ui/select';
 import { Checkbox } from '../ui/checkbox';
+import { columnName } from '../../lib/grid';
 import { FilterConfig } from '../../types/csv';
 
 interface FilterRowProps {
@@ -14,31 +15,31 @@ interface FilterRowProps {
 
 const operatorOptions = {
   text: [
-    { value: 'contains', label: 'Contains' },
-    { value: 'equals', label: 'Equals' },
-    { value: 'startsWith', label: 'Starts with' },
-    { value: 'endsWith', label: 'Ends with' },
-    { value: 'isEmpty', label: 'Is empty' },
-    { value: 'isNotEmpty', label: 'Is not empty' },
-    { value: 'regex', label: 'Regex' },
+    { value: 'contains', label: 'を含む' },
+    { value: 'equals', label: 'と等しい' },
+    { value: 'startsWith', label: 'で始まる' },
+    { value: 'endsWith', label: 'で終わる' },
+    { value: 'isEmpty', label: 'が空欄' },
+    { value: 'isNotEmpty', label: 'が空欄でない' },
+    { value: 'regex', label: '正規表現に一致' },
   ],
   number: [
-    { value: 'equals', label: 'Equals' },
-    { value: 'greater', label: 'Greater than' },
-    { value: 'less', label: 'Less than' },
-    { value: 'greaterOrEqual', label: 'Greater or equal' },
-    { value: 'lessOrEqual', label: 'Less or equal' },
-    { value: 'between', label: 'Between' },
-    { value: 'isEmpty', label: 'Is empty' },
-    { value: 'isNotEmpty', label: 'Is not empty' },
+    { value: 'equals', label: 'と等しい' },
+    { value: 'greater', label: 'より大きい' },
+    { value: 'less', label: 'より小さい' },
+    { value: 'greaterOrEqual', label: '以上' },
+    { value: 'lessOrEqual', label: '以下' },
+    { value: 'between', label: 'の範囲内' },
+    { value: 'isEmpty', label: 'が空欄' },
+    { value: 'isNotEmpty', label: 'が空欄でない' },
   ],
   date: [
-    { value: 'equals', label: 'Equals' },
-    { value: 'dateAfter', label: 'After' },
-    { value: 'dateBefore', label: 'Before' },
-    { value: 'dateRange', label: 'Between' },
-    { value: 'isEmpty', label: 'Is empty' },
-    { value: 'isNotEmpty', label: 'Is not empty' },
+    { value: 'equals', label: 'と等しい' },
+    { value: 'dateAfter', label: 'より後' },
+    { value: 'dateBefore', label: 'より前' },
+    { value: 'dateRange', label: 'の範囲内' },
+    { value: 'isEmpty', label: 'が空欄' },
+    { value: 'isNotEmpty', label: 'が空欄でない' },
   ],
 };
 
@@ -75,8 +76,9 @@ export function FilterRow({ filter, headers, onUpdate, onRemove }: FilterRowProp
   };
 
   return (
-    <div className="flex items-center gap-2 p-2 bg-muted/30 rounded-md">
+    <div className="flex items-center gap-2">
       <Checkbox
+        aria-label="この条件を使う"
         checked={filter.isActive}
         onCheckedChange={(checked) => onUpdate({ isActive: !!checked })}
       />
@@ -84,31 +86,31 @@ export function FilterRow({ filter, headers, onUpdate, onRemove }: FilterRowProp
       <Icon className="h-4 w-4 text-muted-foreground" />
 
       <Select value={filter.column.toString()} onValueChange={handleColumnChange}>
-        <SelectTrigger className="w-40">
-          <SelectValue placeholder="Select column" />
+        <SelectTrigger className="h-8 w-44">
+          <SelectValue placeholder="列を選択" />
         </SelectTrigger>
         <SelectContent>
-          {headers.map((header, index) => (
+          {headers.map((_, index) => (
             <SelectItem key={index} value={index.toString()}>
-              {header || `Column ${index + 1}`}
+              {columnName(headers, index)}
             </SelectItem>
           ))}
         </SelectContent>
       </Select>
 
       <Select value={dataType} onValueChange={handleDataTypeChange}>
-        <SelectTrigger className="w-24">
+        <SelectTrigger className="h-8 w-24">
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          <SelectItem value="text">Text</SelectItem>
-          <SelectItem value="number">Number</SelectItem>
-          <SelectItem value="date">Date</SelectItem>
+          <SelectItem value="text">文字</SelectItem>
+          <SelectItem value="number">数値</SelectItem>
+          <SelectItem value="date">日付</SelectItem>
         </SelectContent>
       </Select>
 
       <Select value={filter.operator} onValueChange={handleOperatorChange}>
-        <SelectTrigger className="w-32">
+        <SelectTrigger className="h-8 w-36">
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
@@ -122,20 +124,21 @@ export function FilterRow({ filter, headers, onUpdate, onRemove }: FilterRowProp
 
       {requiresValue && (
         <Input
-          placeholder="Value"
+          autoFocus={!filter.value}
+          placeholder="値"
           value={filter.value}
           onChange={(e) => onUpdate({ value: e.target.value })}
-          className="w-32"
+          className="h-8 w-40"
           type={dataType === 'number' ? 'number' : dataType === 'date' ? 'date' : 'text'}
         />
       )}
 
       {requiresSecondValue && (
         <Input
-          placeholder="To"
+          placeholder="まで"
           value={filter.value2 || ''}
           onChange={(e) => onUpdate({ value2: e.target.value })}
-          className="w-32"
+          className="h-8 w-40"
           type={dataType === 'number' ? 'number' : dataType === 'date' ? 'date' : 'text'}
         />
       )}
@@ -144,6 +147,8 @@ export function FilterRow({ filter, headers, onUpdate, onRemove }: FilterRowProp
         variant="ghost"
         size="sm"
         onClick={onRemove}
+        aria-label="この条件を削除"
+        title="この条件を削除"
         className="h-8 w-8 p-0 text-muted-foreground hover:text-destructive"
       >
         <X className="h-4 w-4" />

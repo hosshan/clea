@@ -27,6 +27,8 @@ import {
 } from '@/components/ui/dialog';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { columnName } from '@/lib/grid';
+import { focusGridOnClose } from '@/lib/focus';
 import { SortState, SortDirection, SortColumn } from '@/types/csv';
 
 interface SortMenuProps {
@@ -107,32 +109,33 @@ export const SortMenu: React.FC<SortMenuProps> = ({
           <Button
             variant="ghost"
             size="sm"
-            className={`h-8 ${hasSortApplied ? 'bg-blue-50 text-blue-600' : ''}`}
+            className={hasSortApplied ? 'px-2 text-selection' : 'px-2'}
+            title="並べ替え"
           >
-            <ArrowUpDown className="h-4 w-4 mr-2" />
-            Sort
+            <ArrowUpDown className="h-4 w-4" />
+            <span className="hidden xl:inline">並べ替え</span>
             {hasSortApplied && (
-              <span className="ml-1 text-xs bg-blue-600 text-white rounded-full px-1">
+              <span className="rounded-full bg-selection px-1.5 text-xs text-white">
                 {currentSort.columns.length}
               </span>
             )}
           </Button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="w-56">
-          {headers.map((header, index) => (
+        <DropdownMenuContent align="start" className="w-56 max-h-96 overflow-y-auto" onCloseAutoFocus={focusGridOnClose}>
+          {headers.map((_, index) => (
             <DropdownMenuSub key={index}>
               <DropdownMenuSubTrigger className="flex items-center justify-between">
-                <span className="truncate">{header}</span>
+                <span className="truncate">{columnName(headers, index)}</span>
                 {getSortIndicator(index)}
               </DropdownMenuSubTrigger>
               <DropdownMenuSubContent>
                 <DropdownMenuItem onClick={() => handleSingleColumnSort(index, 'Ascending')}>
                   <ArrowUp className="mr-2 h-4 w-4" />
-                  Sort Ascending
+                  昇順（A→Z、小さい順）
                 </DropdownMenuItem>
                 <DropdownMenuItem onClick={() => handleSingleColumnSort(index, 'Descending')}>
                   <ArrowDown className="mr-2 h-4 w-4" />
-                  Sort Descending
+                  降順（Z→A、大きい順）
                 </DropdownMenuItem>
               </DropdownMenuSubContent>
             </DropdownMenuSub>
@@ -143,14 +146,14 @@ export const SortMenu: React.FC<SortMenuProps> = ({
             setIsMultiSortDialogOpen(true);
           }}>
             <Plus className="mr-2 h-4 w-4" />
-            Multi-column Sort
+            複数の列で並べ替え…
           </DropdownMenuItem>
           {hasSortApplied && (
             <>
               <DropdownMenuSeparator />
-              <DropdownMenuItem onClick={onClearSort} className="text-red-600">
+              <DropdownMenuItem onClick={onClearSort} className="text-removed">
                 <X className="mr-2 h-4 w-4" />
-                Clear Sort
+                並べ替えを解除
               </DropdownMenuItem>
             </>
           )}
@@ -161,9 +164,9 @@ export const SortMenu: React.FC<SortMenuProps> = ({
       <Dialog open={isMultiSortDialogOpen} onOpenChange={setIsMultiSortDialogOpen}>
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>Multi-Column Sort</DialogTitle>
+            <DialogTitle>複数の列で並べ替え</DialogTitle>
             <DialogDescription>
-              Configure sorting for multiple columns. Columns are sorted in the order listed.
+              上にある列から順に優先して並べます。
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-4 py-4">
@@ -182,9 +185,9 @@ export const SortMenu: React.FC<SortMenuProps> = ({
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    {headers.map((header, headerIndex) => (
+                    {headers.map((_, headerIndex) => (
                       <SelectItem key={headerIndex} value={headerIndex.toString()}>
-                        {header}
+                        {columnName(headers, headerIndex)}
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -202,13 +205,13 @@ export const SortMenu: React.FC<SortMenuProps> = ({
                     <SelectItem value="Ascending">
                       <div className="flex items-center">
                         <ArrowUp className="mr-2 h-4 w-4" />
-                        Asc
+                        昇順
                       </div>
                     </SelectItem>
                     <SelectItem value="Descending">
                       <div className="flex items-center">
                         <ArrowDown className="mr-2 h-4 w-4" />
-                        Desc
+                        降順
                       </div>
                     </SelectItem>
                   </SelectContent>
@@ -230,7 +233,7 @@ export const SortMenu: React.FC<SortMenuProps> = ({
               className="w-full"
             >
               <Plus className="mr-2 h-4 w-4" />
-              Add Sort Column
+              列を追加
             </Button>
           </div>
           <DialogFooter>
@@ -238,10 +241,10 @@ export const SortMenu: React.FC<SortMenuProps> = ({
               variant="outline"
               onClick={() => setIsMultiSortDialogOpen(false)}
             >
-              Cancel
+              キャンセル
             </Button>
             <Button onClick={handleMultiSortApply}>
-              Apply Sort
+              並べ替える
             </Button>
           </DialogFooter>
         </DialogContent>

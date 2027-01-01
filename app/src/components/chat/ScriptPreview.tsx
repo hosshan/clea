@@ -42,7 +42,7 @@ export function ScriptPreview({
       <div className="flex items-center justify-between p-2 bg-muted/50 border-b overflow-hidden min-w-0">
         <div className="flex items-center gap-2">
           <Code className="w-4 h-4 text-muted-foreground" />
-          <span className="text-xs font-medium">Python Script</span>
+          <span className="text-xs font-medium">Python スクリプト</span>
           <Badge
             variant={
               isTransformation
@@ -57,17 +57,17 @@ export function ScriptPreview({
           </Badge>
           {isRunning && (
             <Badge variant="secondary" className="text-xs">
-              Running...
+              実行中…
             </Badge>
           )}
           {isCompleted && (
             <Badge variant="default" className="text-xs bg-green-600">
-              Completed
+              完了
             </Badge>
           )}
           {isFailed && (
             <Badge variant="destructive" className="text-xs">
-              Failed
+              失敗
             </Badge>
           )}
         </div>
@@ -104,7 +104,7 @@ export function ScriptPreview({
               onClick={onEdit}
               disabled={isRunning}
             >
-              Edit
+              編集
             </Button>
           )}
           {onExecute && isPending && (
@@ -113,7 +113,7 @@ export function ScriptPreview({
               onClick={onExecute}
               disabled={isRunning}
             >
-              {isTransformation ? 'Approve & Execute' : 'Execute'}
+              {isTransformation ? '承認して実行' : '実行'}
             </Button>
           )}
         </div>

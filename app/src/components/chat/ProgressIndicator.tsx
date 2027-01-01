@@ -29,7 +29,7 @@ export function ProgressIndicator({ progress, className }: ProgressIndicatorProp
 
   // Safely get values with defaults
   const progressPercentage = progress.progressPercentage ?? 0;
-  const currentStep = progress.currentStep ?? 'Processing...';
+  const currentStep = progress.currentStep ?? '処理しています…';
   const processedRows = progress.processedRows ?? 0;
   const totalRows = progress.totalRows ?? 0;
 
@@ -46,7 +46,7 @@ export function ProgressIndicator({ progress, className }: ProgressIndicatorProp
             <Loader2 className="w-4 h-4 animate-spin text-primary" />
           )}
           <span className="text-sm font-medium">
-            {isCompleted ? 'Completed' : isError ? 'Failed' : 'Processing'}
+            {isCompleted ? '完了' : isError ? '失敗' : '処理中'}
           </span>
         </div>
         <Badge variant="secondary" className="text-xs">
